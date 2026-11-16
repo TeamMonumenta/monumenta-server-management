@@ -13,8 +13,8 @@ import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtIo;
+import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
-import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.storage.RegionFile;
@@ -81,9 +81,9 @@ public class WorldStorageAdapter_craftbukkit implements WorldStorageAdapter {
 			if (level == null) {
 				throw new IOException("Unable to find world name for path \"%s\"".formatted(path));
 			}
-			ResourceKey<Level> levelKey = ResourceKey.create(Registries.DIMENSION, new ResourceLocation("minecraft:" + level));
+			ResourceKey<Level> levelKey = ResourceKey.create(Registries.DIMENSION, Identifier.withDefaultNamespace(level));
 			RegionStorageInfo info = new RegionStorageInfo("world", levelKey, type);
-			mRegionFile = new RegionFile(path, path.getParent(), false);
+			mRegionFile = new RegionFile(info, path, path.getParent(), false);
 		}
 
 		@Override

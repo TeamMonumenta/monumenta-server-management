@@ -49,5 +49,11 @@ monumenta {
 			compileOnly(annotations)
 		}
 	}
+	versionAdapter("adapter_26_1_2", "26.1.2.build.+") {
+		dependencies {
+			compileOnly(nbtapi)
+			compileOnly(annotations)
+		}
+	}
 	gitPrefix("world-management/")
 }
