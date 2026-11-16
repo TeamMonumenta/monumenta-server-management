@@ -7,11 +7,18 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtIo;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.storage.RegionFile;
+import net.minecraft.world.level.chunk.storage.RegionStorageInfo;
 import org.jetbrains.annotations.Nullable;
 
 /*
@@ -62,6 +69,20 @@ public class WorldStorageAdapter_craftbukkit implements WorldStorageAdapter {
 			// - write synchronously (disabled because if a crash leaves something half-written
 			//   we just delete and retry instead of trying to recover it, since this is only
 			//   used for world copying before players ever get access to the chunks)
+
+			// TODO: if we decide to make individual worlds "worlds" instead of dimensions,
+			// TODO: most of this needs to change, this assumes a hardcoded path and that all
+			// TODO: worlds are dimensions of the main world named `world`
+			String world = "world";
+			Matcher matcher = Pattern.compile("world/dimensions/minecraft/([a-zA-Z0-9_-]+)/([a-zA-Z0-9_-]+)/")
+				.matcher(path.toString());
+			String level = matcher.group(1);
+			String type = matcher.group(2); // should be only ever `entities` or `region`
+			if (level == null) {
+				throw new IOException("Unable to find world name for path \"%s\"".formatted(path));
+			}
+			ResourceKey<Level> levelKey = ResourceKey.create(Registries.DIMENSION, new ResourceLocation("minecraft:" + level));
+			RegionStorageInfo info = new RegionStorageInfo("world", levelKey, type);
 			mRegionFile = new RegionFile(path, path.getParent(), false);
 		}
 
