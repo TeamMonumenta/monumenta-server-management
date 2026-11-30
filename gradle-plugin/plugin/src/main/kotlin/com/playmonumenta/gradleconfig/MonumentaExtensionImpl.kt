@@ -44,7 +44,7 @@ private fun setupProject(
         maven("https://repo.maven.apache.org/maven2/")
         maven("https://jitpack.io")
         maven("https://oss.sonatype.org/content/repositories/snapshots")
-        maven("https://repo.codemc.org/repository/maven-public/")
+        maven("https://repo.codemc.io/repository/maven-public/")
         maven("https://maven.playmonumenta.com/releases")
         maven("https://maven.playmonumenta.com/snapshots")
     }
