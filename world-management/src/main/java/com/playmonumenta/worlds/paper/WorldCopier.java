@@ -3,11 +3,15 @@ package com.playmonumenta.worlds.paper;
 import com.playmonumenta.worlds.common.MMLog;
 import com.playmonumenta.worlds.common.utils.FileUtils;
 import com.playmonumenta.worlds.paper.RegionFileRewriter.RegionKind;
+import de.tr7zw.nbtapi.iface.ReadWriteNBT;
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Random;
 import java.util.Set;
+import java.util.UUID;
 
 /*
  * Copies a Minecraft world folder in-process while regenerating every entity UUID, so the copy can
@@ -62,6 +66,7 @@ public final class WorldCopier {
 					}
 				}
 			}
+			regenLevelUUID(dest);
 			MMLog.trace("WorldCopier: copyWorldRegenUuids completed for dest=" + dest);
 		} catch (IOException | RuntimeException | Error ex) {
 			MMLog.trace("WorldCopier: copyWorldRegenUuids failed for dest=" + dest + ": " + ex);
@@ -119,5 +124,15 @@ public final class WorldCopier {
 				}
 			}
 		}
+	}
+
+	private static void regenLevelUUID(Path newWorld) throws IOException {
+		Path path = newWorld.resolve(Path.of("./data/paper/metadata.dat"));
+		ReadWriteNBT nbt = WorldStorageAdapters.get().readNbtFile(path);
+		Random random = new Random();
+		nbt.getOrCreateCompound("data").setIntArray("uuid", new int[]{
+			random.nextInt(), random.nextInt(), random.nextInt(), random.nextInt()
+		});
+		WorldStorageAdapters.get().writeNbtFile(path, nbt);
 	}
 }
