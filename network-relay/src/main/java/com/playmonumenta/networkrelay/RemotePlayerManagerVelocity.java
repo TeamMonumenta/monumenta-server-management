@@ -139,6 +139,12 @@ public final class RemotePlayerManagerVelocity extends RemotePlayerManagerAbstra
 		// update local player with data
 		if (updateLocalPlayer(localPlayer, false, forceBroadcast)) {
 			localPlayer.broadcast();
+			if (!player.isActive() && !mClientProxyConnectedPlayers.contains(player.getUniqueId())) {
+				MMLog.debug(() -> "Player " + player.getUsername() + " disconnected during refresh; re-sending logout");
+				RemotePlayerProxy offlinePlayer = fromLocal(player, false);
+				updateLocalPlayer(offlinePlayer, false, true);
+				offlinePlayer.broadcast();
+			}
 		}
 	}
 
@@ -245,16 +251,9 @@ public final class RemotePlayerManagerVelocity extends RemotePlayerManagerAbstra
 		if (mClientProxyConnectedPlayers.remove(player.getUniqueId())) {
 			// The DisconnectEvent can fire BEFORE PostLoginEvent
 			if (isPlayerOnline(player.getUniqueId())) {
-				String playerProxy = getPlayerProxy(player.getUniqueId());
-				if (playerProxy != null && !playerProxy.equals(getServerId())) {
-					MMLog.warning(() -> "Refusing to unregister player " + player.getUsername() + ": they are on another proxy");
-					refreshRemotePlayer(player.getUniqueId());
-				} else {
-					RemotePlayerProxy localPlayer = fromLocal(player, false);
-					if (updateLocalPlayer(localPlayer, false, true)) {
-						localPlayer.broadcast();
-					}
-				}
+				RemotePlayerProxy localPlayer = fromLocal(player, false);
+				updateLocalPlayer(localPlayer, false, true);
+				localPlayer.broadcast();
 			}
 		}
 		return null;

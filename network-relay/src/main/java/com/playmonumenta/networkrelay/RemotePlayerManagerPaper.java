@@ -4,7 +4,9 @@ import com.google.gson.JsonObject;
 import com.playmonumenta.networkrelay.util.MMLog;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -20,6 +22,7 @@ import org.jetbrains.annotations.Nullable;
 
 public final class RemotePlayerManagerPaper extends RemotePlayerManagerAbstraction implements Listener {
 	private static final RemotePlayerManagerPaper INSTANCE = new RemotePlayerManagerPaper();
+	private final Set<UUID> mQuittingPlayers = ConcurrentHashMap.newKeySet();
 
 	private RemotePlayerManagerPaper() {
 		String lShard = getServerId();
@@ -134,6 +137,10 @@ public final class RemotePlayerManagerPaper extends RemotePlayerManagerAbstracti
 
 	// Run this on local players whenever their information is out of date
 	void refreshLocalPlayer(Player player, boolean forceBroadcast) {
+		if (mQuittingPlayers.contains(player.getUniqueId())) {
+			MMLog.debug(() -> "Not refreshing quitting player " + player.getName());
+			return;
+		}
 		MMLog.debug(() -> "Refreshing local player " + player.getName());
 		RemotePlayerMinecraft localPlayer = fromLocal(player, true);
 
@@ -220,22 +227,23 @@ public final class RemotePlayerManagerPaper extends RemotePlayerManagerAbstracti
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
 	public void playerJoinEvent(PlayerJoinEvent event) {
 		Player player = event.getPlayer();
+		mQuittingPlayers.remove(player.getUniqueId());
 		refreshLocalPlayer(player, true);
 	}
 
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
 	public void playerQuitEvent(PlayerQuitEvent event) {
 		Player player = event.getPlayer();
-		RemotePlayerAbstraction remotePlayer = getRemotePlayerShard(getRemotePlayer(player.getUniqueId()));
-		if (remotePlayer != null && remotePlayer.mIsOnline && !remotePlayer.mServerId.equals(getServerId())) {
-			MMLog.warning(() -> "Refusing to unregister player " + player.getName() + ": they are on another shard");
-			refreshRemotePlayer(player.getUniqueId());
-			return;
+		UUID uuid = player.getUniqueId();
+		mQuittingPlayers.add(uuid);
+		if (NetworkRelay.getInstance().isEnabled()) {
+			Bukkit.getScheduler().runTask(NetworkRelay.getInstance(), () -> mQuittingPlayers.remove(uuid));
+		} else {
+			mQuittingPlayers.remove(uuid);
 		}
 		RemotePlayerMinecraft localPlayer = fromLocal(player, false);
-		if (updateLocalPlayer(localPlayer, false, true)) {
-			localPlayer.broadcast();
-		}
+		updateLocalPlayer(localPlayer, false, true);
+		localPlayer.broadcast();
 	}
 
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
