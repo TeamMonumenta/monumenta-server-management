@@ -37,6 +37,13 @@ public class LifecycleFuzzTest {
 	private static final int DEFAULT_SEEDS = 8;
 	private static final int OPS_PER_SEED = 60;
 	private static final String TARGET = "other_shard";
+	/* Redis stalls writes for up to this long */
+	private static final int MAX_STALL_MILLIS = 250;
+	/*
+	 * A login waits this long for the session lease. The harness's 200 ms is shorter than a stall, so a
+	 * release held up by one would refuse a login that production, waiting 20 s, lets in.
+	 */
+	private static final long LEASE_WAIT_MILLIS = 4 * MAX_STALL_MILLIS;
 
 	@Test
 	void randomLifecyclesAlwaysLoadTheLatestSave() throws Exception {
@@ -80,6 +87,7 @@ public class LifecycleFuzzTest {
 		private Run(RedisSyncTestHarness harness, long seed) throws Exception {
 			mHarness = harness;
 			mRandom = new Random(seed);
+			SessionLease.setAcquireWaitMillis(LEASE_WAIT_MILLIS);
 			mModerator = harness.join("Moderator");
 			/* Fired only for a save the plugin is actually making */
 			harness.onEvent(PlayerSaveEvent.class, EventPriority.MONITOR, event -> mSaves.merge(event.getPlayer(), 1, Integer::sum));
@@ -236,7 +244,7 @@ public class LifecycleFuzzTest {
 				log("tick x" + ticks);
 				mHarness.tick(ticks);
 			} else {
-				int millis = 50 + mRandom.nextInt(200);
+				int millis = 50 + mRandom.nextInt(MAX_STALL_MILLIS - 50);
 				log("redis stalls writes for " + millis + "ms");
 				mHarness.pauseRedisWrites(millis);
 			}
