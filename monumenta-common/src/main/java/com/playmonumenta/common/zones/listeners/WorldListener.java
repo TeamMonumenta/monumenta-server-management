@@ -25,7 +25,11 @@ public class WorldListener implements Listener {
 		mPlugin.mZoneManager.onUnloadWorld(event.getWorld());
 	}
 
-	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+	/*
+	 * Zone leave actions can change the player (tags, abilities, game mode) and can trigger other plugin functionality
+	 * This needs to run as early as possible during player quit
+	 */
+	@EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
 	public void playerQuitEvent(PlayerQuitEvent event) {
 		mPlugin.mZoneManager.unregisterPlayer(event.getPlayer());
 	}
