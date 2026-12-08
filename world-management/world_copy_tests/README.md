@@ -132,7 +132,7 @@ Run the Python reference copy for a single world:
 
 Validate outputs against inputs:
 ```bash
-.venv/bin/python validate.py [--python-reference] inputs/ outputs/
+.venv/bin/python validate.py inputs/ outputs/
 ```
 
 ## Modifying the Java `WorldCopier`
@@ -186,11 +186,8 @@ them. If an implementation changes, update these notes rather than tightening th
   chunks it copies without modification; Python rewrites all chunks as type 2 (zlib). The
   W6 validator only asserts compression type for modified (UUID-bearing) chunks.
 - **Top-level copy whitelist**: only the Java copier has one. `copy_world.py` writes
-  `level.dat` plus the `region/`/`entities/` chunk data and nothing else, so it never copies
-  `monumenta/`. Unlike the items below this is a capability gap rather than an incidental
-  difference, so the W2 validator gates it on the `--python-reference` flag
-  (`run_python_test.py` passes it; the Java stage still asserts the whitelist in full) rather
-  than tolerating a missing `monumenta/` unconditionally.
+  `level.dat`, the `region/`/`entities/` chunk data and `monumenta/`, and nothing else, so it
+  drops the same entries without needing a list.
 - **Force-external small chunks**: Python re-serializes every chunk, so a chunk forced external
   via the `force_external` flag (but small enough to fit inline) collapses back inline. Java only
   rewrites chunks whose UUIDs changed, so such a chunk stays external unless it also carried a
