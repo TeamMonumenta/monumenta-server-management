@@ -183,6 +183,59 @@
             </property>
         </properties>
     </rule>
+	<rule name="UseSoundCategory"
+		  language="java"
+		  message="Do not call playSound without using a SoundCategory."
+		  class="net.sourceforge.pmd.lang.rule.xpath.XPathRule">
+		<description>
+			Sound Category should be explicitly stated.
+		</description>
+		<priority>2</priority>
+		<properties>
+			<property name="xpath">
+				<value>
+					<![CDATA[
+                    //MethodCall[
+                        (@MethodName = 'playSound')
+                        and *[1][
+                        	pmd-java:typeIs('org.bukkit.World')
+                        	or pmd-java:typeIs('org.bukkit.entity.Entity')
+						]
+                        and count(ArgumentList/*) = 4
+                    ]
+                    ]]>
+				</value>
+			</property>
+		</properties>
+	</rule>
+	<rule name="UseSoundCategoryOtherThenMaster"
+		  language="java"
+		  message="Do not call playSound with SoundCategory.MASTER"
+		  class="net.sourceforge.pmd.lang.rule.xpath.XPathRule">
+		<description>
+			Sound Category master shouldn't be used to put more control over volume in the end users hands.
+		</description>
+		<priority>2</priority>
+		<properties>
+			<property name="xpath">
+				<value>
+					<![CDATA[
+					//MethodCall[
+						@MethodName = 'playSound'
+						and *[1][
+							pmd-java:typeIs('org.bukkit.World')
+							or pmd-java:typeIs('org.bukkit.entity.Entity')
+						]
+						and ArgumentList/FieldAccess[
+							@Name = 'MASTER'
+							and pmd-java:typeIs('org.bukkit.SoundCategory')
+						]
+					]
+					]]>
+				</value>
+			</property>
+		</properties>
+	</rule>
     <rule name="UseJetbrainsAnnotations"
           language="java"
           message="Use org.jetbrains.annotations.*"
