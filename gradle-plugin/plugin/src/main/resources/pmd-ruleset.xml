@@ -183,59 +183,59 @@
             </property>
         </properties>
     </rule>
-	<rule name="UseSoundCategory"
-		  language="java"
-		  message="Do not call playSound without using a SoundCategory."
-		  class="net.sourceforge.pmd.lang.rule.xpath.XPathRule">
-		<description>
-			Sound Category should be explicitly stated.
-		</description>
-		<priority>2</priority>
-		<properties>
-			<property name="xpath">
-				<value>
-					<![CDATA[
+    <rule name="UseSoundCategory"
+          language="java"
+          message="Do not call playSound() without a SoundCategory. Pass the category that fits the sound, such as HOSTILE, PLAYERS or BLOCKS."
+          class="net.sourceforge.pmd.lang.rule.xpath.XPathRule">
+        <description>
+            playSound() without a SoundCategory plays the sound in the MASTER category, so players can only turn it down by turning down every other sound with it. Pass the category that fits the sound so its own volume slider controls it.
+        </description>
+        <priority>2</priority>
+        <properties>
+            <property name="xpath">
+                <value>
+                    <![CDATA[
                     //MethodCall[
-                        (@MethodName = 'playSound')
+                        @MethodName = 'playSound'
                         and *[1][
-                        	pmd-java:typeIs('org.bukkit.World')
-                        	or pmd-java:typeIs('org.bukkit.entity.Entity')
-						]
+                            pmd-java:typeIs('org.bukkit.World')
+                            or pmd-java:typeIs('org.bukkit.entity.Entity')
+                        ]
                         and count(ArgumentList/*) = 4
                     ]
                     ]]>
-				</value>
-			</property>
-		</properties>
-	</rule>
-	<rule name="UseSoundCategoryOtherThenMaster"
-		  language="java"
-		  message="Do not call playSound with SoundCategory.MASTER"
-		  class="net.sourceforge.pmd.lang.rule.xpath.XPathRule">
-		<description>
-			Sound Category master shouldn't be used to put more control over volume in the end users hands.
-		</description>
-		<priority>2</priority>
-		<properties>
-			<property name="xpath">
-				<value>
-					<![CDATA[
-					//MethodCall[
-						@MethodName = 'playSound'
-						and *[1][
-							pmd-java:typeIs('org.bukkit.World')
-							or pmd-java:typeIs('org.bukkit.entity.Entity')
-						]
-						and ArgumentList/FieldAccess[
-							@Name = 'MASTER'
-							and pmd-java:typeIs('org.bukkit.SoundCategory')
-						]
-					]
-					]]>
-				</value>
-			</property>
-		</properties>
-	</rule>
+                </value>
+            </property>
+        </properties>
+    </rule>
+    <rule name="UseSoundCategoryOtherThanMaster"
+          language="java"
+          message="Do not play sounds with SoundCategory.MASTER. Use the category that fits the sound instead, such as HOSTILE, PLAYERS or BLOCKS."
+          class="net.sourceforge.pmd.lang.rule.xpath.XPathRule">
+        <description>
+            Sounds in the MASTER category can only be turned down with the master volume slider, which turns down everything else too. Putting each sound in the category that fits it lets players control how loud it is on its own.
+        </description>
+        <priority>2</priority>
+        <properties>
+            <property name="xpath">
+                <value>
+                    <![CDATA[
+                    //MethodCall[
+                        @MethodName = 'playSound'
+                        and *[1][
+                            pmd-java:typeIs('org.bukkit.World')
+                            or pmd-java:typeIs('org.bukkit.entity.Entity')
+                        ]
+                        and ArgumentList/FieldAccess[
+                            @Name = 'MASTER'
+                            and pmd-java:typeIs('org.bukkit.SoundCategory')
+                        ]
+                    ]
+                    ]]>
+                </value>
+            </property>
+        </properties>
+    </rule>
     <rule name="UseJetbrainsAnnotations"
           language="java"
           message="Use org.jetbrains.annotations.*"
