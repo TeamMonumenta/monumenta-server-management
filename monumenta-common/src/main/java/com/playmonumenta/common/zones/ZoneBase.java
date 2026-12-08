@@ -130,6 +130,34 @@ public class ZoneBase {
 	}
 
 	/*
+	 * True if this and the other zone cover exactly the same blocks, whatever their parents.
+	 */
+	public boolean sameBounds(ZoneBase other) {
+		for (Axis axis : Axis.values()) {
+			if (VectorUtils.vectorAxis(mPosition, axis) != VectorUtils.vectorAxis(other.mPosition, axis)
+				|| VectorUtils.vectorAxis(mSize, axis) != VectorUtils.vectorAxis(other.mSize, axis)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/*
+	 * True if this and the other zone overlap; a cheaper test than overlappingZone() != null.
+	 */
+	public boolean intersects(ZoneBase other) {
+		for (Axis axis : Axis.values()) {
+			double selfMin = VectorUtils.vectorAxis(mPosition, axis);
+			double otherMin = VectorUtils.vectorAxis(other.mPosition, axis);
+			if (selfMin >= otherMin + VectorUtils.vectorAxis(other.mSize, axis) ||
+			    otherMin >= selfMin + VectorUtils.vectorAxis(mSize, axis)) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/*
 	 * Returns a ZoneBase that is inside this and the other zone.
 	 */
 	public @Nullable ZoneBase overlappingZone(ZoneBase other) {
