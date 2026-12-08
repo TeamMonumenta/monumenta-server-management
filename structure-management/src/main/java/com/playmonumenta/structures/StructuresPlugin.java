@@ -6,6 +6,7 @@ import com.playmonumenta.structures.commands.CompassRespawn;
 import com.playmonumenta.structures.commands.ForceConquerRespawn;
 import com.playmonumenta.structures.commands.ForceloadLazy;
 import com.playmonumenta.structures.commands.ListRespawningStructures;
+import com.playmonumenta.structures.commands.ListStructureVersions;
 import com.playmonumenta.structures.commands.LoadStructure;
 import com.playmonumenta.structures.commands.ReloadStructures;
 import com.playmonumenta.structures.commands.RemoveRespawningStructure;
@@ -44,6 +45,7 @@ public class StructuresPlugin extends JavaPlugin implements Executor {
 		ForceConquerRespawn.register();
 		ForceloadLazy.register();
 		ListRespawningStructures.register();
+		ListStructureVersions.register();
 		LoadStructure.register();
 		ReloadStructures.register(this);
 		RemoveRespawningStructure.register();
