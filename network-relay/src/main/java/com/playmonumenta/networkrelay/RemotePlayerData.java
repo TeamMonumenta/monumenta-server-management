@@ -27,6 +27,10 @@ public class RemotePlayerData implements Comparable<RemotePlayerData> {
 		if (playerData.mIsOnline) {
 			return mPlayerData.put(serverType, playerData);
 		} else {
+			RemotePlayerAbstraction current = mPlayerData.get(serverType);
+			if (current != null && !current.mServerId.equals(playerData.mServerId)) {
+				return null;
+			}
 			return unregister(serverType);
 		}
 	}

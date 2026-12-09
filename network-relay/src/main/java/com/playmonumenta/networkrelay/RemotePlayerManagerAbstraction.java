@@ -235,6 +235,12 @@ public abstract class RemotePlayerManagerAbstraction {
 		String serverType = player.getServerType();
 		RemotePlayerAbstraction oldPlayer = oldPlayerData != null ? oldPlayerData.get(serverType) : null;
 
+		if (!player.mIsOnline && oldPlayer != null && oldPlayer.mIsOnline && !oldPlayer.mServerId.equals(player.mServerId)) {
+			MMLog.debug(() -> "Ignoring stale offline data for " + player.mName + " from " + player.mServerId
+				+ "; they are on " + oldPlayer.mServerId + " serverType=" + serverType);
+			return false;
+		}
+
 		// Gather plugin data (if local and online)
 		if (!isRemote && player.mIsOnline) {
 			player.mPluginData.clear();
