@@ -193,12 +193,8 @@ public class RespawningStructure implements Comparable<RespawningStructure> {
 				postRespawnCommand,
 				nextRespawnPath, spawnerBreakTrigger);
 
-			// Load the first schematic to get its size
-			return StructuresAPI.loadStructure(structure.mGenericVariants.get(0)).thenApply((clipboard) -> {
-				if (specialPaths != null) {
-					structure.mSpecialVariants.addAll(specialPaths);
-				}
-
+			// Load the first schematic to get its size and structure void blocks, scanning it on the async thread that loaded it
+			return StructuresAPI.loadStructure(structure.mGenericVariants.get(0), (clipboard) -> {
 				// TODO: Add a check that these are all the same size
 
 				// Determine structure size
@@ -228,11 +224,17 @@ public class RespawningStructure implements Comparable<RespawningStructure> {
 				}
 				structure.mStructureVoidBlocks = structureVoidBlocks;
 
-				structure.registerZone();
-
 				clipboard.close();
 
 				return structure;
+			}).thenApply((loadedStructure) -> {
+				if (specialPaths != null) {
+					loadedStructure.mSpecialVariants.addAll(specialPaths);
+				}
+
+				loadedStructure.registerZone();
+
+				return loadedStructure;
 			});
 		} catch (Exception ex) {
 			future.completeExceptionally(ex);

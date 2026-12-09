@@ -40,6 +40,7 @@ import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
@@ -102,7 +103,22 @@ public class StructuresAPI {
 	 * clipboard will be non-null on success, otherwise ex will be a non-null exception if something went wrong
 	 */
 	public static CompletableFuture<BlockArrayClipboard> loadStructure(@NotNull String path) {
-		CompletableFuture<BlockArrayClipboard> future = new CompletableFuture<>();
+		return loadStructure(path, clipboard -> clipboard);
+	}
+
+	/**
+	 * Loads a structure from the disk and processes it on the async thread that loaded it.
+	 * <p>
+	 * Must be called from main thread, will return immediately and do its work on an async thread
+	 *
+	 * @param path Relative path under the structures/ folder of the structure to load, not including the extension
+	 * @param asyncProcess Called on the async thread with the loaded clipboard. Must not touch the world or other main thread state
+	 *
+	 * @return Returns a future which will be completed on the main thread with the result of asyncProcess, or with an exception
+	 * if loading or asyncProcess failed
+	 */
+	public static <T> CompletableFuture<T> loadStructure(@NotNull String path, @NotNull Function<BlockArrayClipboard, T> asyncProcess) {
+		CompletableFuture<T> future = new CompletableFuture<>();
 
 		MMLog.debug("loadStructure: Started loading structure '" + path + "'");
 		Bukkit.getScheduler().runTaskAsynchronously(StructuresPlugin.getInstance(), () -> {
@@ -127,10 +143,11 @@ public class StructuresAPI {
 					return;
 				}
 				MMLog.debug("loadStructure: Async loaded structure '" + path + "'");
+				T result = asyncProcess.apply(clipboard);
 
 				Bukkit.getScheduler().runTask(StructuresPlugin.getInstance(), () -> {
 					MMLog.debug("loadStructure: Completing future on main thread for '" + path + "'");
-					future.complete(clipboard);
+					future.complete(result);
 					MMLog.debug("loadStructure: Loading complete for '" + path + "'");
 				});
 			} catch (Exception ex) {
