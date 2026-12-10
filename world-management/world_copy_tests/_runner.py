@@ -72,17 +72,9 @@ def clean_outputs() -> None:
     os.makedirs(OUTPUTS, exist_ok=True)
 
 
-def validate(python_reference: bool = False) -> None:
-    """Validate outputs against inputs.
-
-    python_reference relaxes the assertions the Python reference copier is known
-    not to satisfy (see validate.py PYTHON_REFERENCE); the Java stage stays strict.
-    """
-    cmd = [sys.executable, os.path.join(HERE, "validate.py")]
-    if python_reference:
-        cmd.append("--python-reference")
-    cmd += [INPUTS, OUTPUTS]
-    run(cmd)
+def validate() -> None:
+    """Validate outputs against inputs."""
+    run([sys.executable, os.path.join(HERE, "validate.py"), INPUTS, OUTPUTS])
 
 
 def fixture_names() -> list[str]:
