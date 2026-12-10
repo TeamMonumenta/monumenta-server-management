@@ -83,3 +83,27 @@ The full rationale and a "which method do I want" table live in the [LocUtil cla
 ## monumenta-zones
 
 Spatial zone manager with O(log(n)) lookup performance. Dependency for both ScriptedQuests and MonumentaStructureManagement.
+
+### Testing
+
+```bash
+./gradlew :monumenta-common:test      # a few seconds, part of every build
+./gradlew :monumenta-common:zoneTest  # all zone tests, a minute or two
+```
+
+The zone tests build zone trees and compare every lookup (points, bounding boxes, world and property lookups, "Total eclipse"
+messages) against a brute-force answer worked out from the zones' boxes alone. Because they don't check how zones are split
+into fragments, they still apply after a change to the build or the tree. Every build runs the hand-made edge cases and a few
+generated configurations. `zoneTest` adds hundreds more generated configurations and a dataset made from two shards' zones
+(`src/test/resources/zones`), merged and rearranged so that no zone is where it is in game. GitHub runs `zoneTest` on pull
+requests that change zone code or these tests.
+
+To time the build and lookups, before and after a change:
+
+```bash
+./gradlew :monumenta-common:zoneBench                  # composite, 5 builds each
+./gradlew :monumenta-common:zoneBench --args="10 composite"
+```
+
+It prints the fastest, median and slowest build and the time per lookup. Run it on an otherwise idle machine, before and
+after a change in turn, twice each: build times vary by a few percent between runs, lookup times by up to 20%.

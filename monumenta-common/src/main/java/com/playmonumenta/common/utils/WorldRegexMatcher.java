@@ -1,5 +1,6 @@
 package com.playmonumenta.common.utils;
 
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -16,11 +17,15 @@ public class WorldRegexMatcher {
 	private final Map<String, Set<String>> mPatternWorldMatches = new HashMap<>();
 
 	public WorldRegexMatcher(Set<String> worldRegexes) throws PatternSyntaxException {
+		this(worldRegexes, Bukkit.getWorlds());
+	}
+
+	public WorldRegexMatcher(Set<String> worldRegexes, Collection<? extends World> worlds) throws PatternSyntaxException {
 		for (String worldRegexStr : worldRegexes) {
 			mPatterns.put(worldRegexStr, Pattern.compile(worldRegexStr));
 		}
 
-		for (World world : Bukkit.getWorlds()) {
+		for (World world : worlds) {
 			onLoadWorld(world);
 		}
 	}

@@ -47,6 +47,8 @@ public class ZoneManager {
 	private static @MonotonicNonNull ZoneManager INSTANCE = null;
 	static @MonotonicNonNull BukkitRunnable mPlayerTracker = null;
 	static @Nullable BukkitRunnable mAsyncReloadHandler = null;
+	// Set only by tests, which have no plugin to create the ZoneManager
+	static @Nullable WorldRegexMatcher mTestWorldRegexMatcher = null;
 
 	private @Nullable CompletableFuture<Void> mReloadFuture = null;
 	private @Nullable ZoneState mReloadingState = null;
@@ -62,6 +64,11 @@ public class ZoneManager {
 	private ZoneManager(MonumentaCommonPlugin plugin) {
 		mPlugin = plugin;
 		mQueuedReloadRequesters.add(Bukkit.getConsoleSender());
+	}
+
+	static WorldRegexMatcher worldRegexMatcher() {
+		WorldRegexMatcher testMatcher = mTestWorldRegexMatcher;
+		return testMatcher != null ? testMatcher : getInstance().getWorldRegexMatcher();
 	}
 
 	public static ZoneManager getInstance() {
