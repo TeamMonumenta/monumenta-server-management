@@ -37,10 +37,24 @@ public class ZoneTreeFactory {
 		protected void splitByOverlap(ZoneBase overlap, ZoneFragments otherZone, boolean includeOther) {
 			List<ZoneFragment> newFragments = new ArrayList<>();
 			for (ZoneFragment fragment : mFragments) {
+				if (!fragment.intersects(overlap)) {
+					newFragments.add(fragment);
+					continue;
+				}
+
 				@Nullable ZoneBase subOverlap = fragment.overlappingZone(overlap);
 
 				if (subOverlap == null) {
 					newFragments.add(fragment);
+					continue;
+				}
+
+				// A fragment entirely inside the overlap is not split: it is kept whole with the new parent, or discarded
+				if (subOverlap.sameBounds(fragment)) {
+					if (includeOther) {
+						fragment.addParent(otherZone.mZone);
+						newFragments.add(fragment);
+					}
 					continue;
 				}
 

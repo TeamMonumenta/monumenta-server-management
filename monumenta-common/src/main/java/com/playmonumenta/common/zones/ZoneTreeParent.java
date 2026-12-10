@@ -3,6 +3,7 @@ package com.playmonumenta.common.zones;
 import com.playmonumenta.common.utils.VectorUtils;
 import java.io.PrintStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -65,36 +66,28 @@ public class ZoneTreeParent extends ZoneTreeBase {
 		bestSplit.mPriority = mFragmentCount;
 		int sufficientPriority = mFragmentCount / 2;
 
+		// The median lower or upper edge on some axis is almost always a sufficient pivot
+		for (Axis axis : AXIS_ORDER) {
+			for (double pivot : medianPivots(zones, axis)) {
+				ParentData testSplit = split(zones, axis, pivot);
+				if (testSplit.mPriority < bestSplit.mPriority) {
+					bestSplit = testSplit;
+				}
+			}
+		}
+
 		findSufficientPivot:
 		for (ZoneFragment pivotZone : zones) {
+			if (bestSplit.mPriority <= sufficientPriority) {
+				break;
+			}
 			for (Axis axis : AXIS_ORDER) {
 				double[] possiblePivots = {
 					VectorUtils.vectorAxis(pivotZone.minCorner(), axis),
 					VectorUtils.vectorAxis(pivotZone.maxCornerExclusive(), axis)
 				};
 				for (double pivot : possiblePivots) {
-					ParentData testSplit = new ParentData(axis);
-					testSplit.mPivot = pivot;
-					testSplit.mMidMin = Double.MAX_VALUE;
-					testSplit.mMidMax = Double.MIN_VALUE;
-
-					for (ZoneFragment zone : zones) {
-						if (pivot >= VectorUtils.vectorAxis(zone.maxCornerExclusive(), axis)) {
-							testSplit.mLess.add(zone);
-						} else if (pivot >= VectorUtils.vectorAxis(zone.minCorner(), axis)) {
-							testSplit.mMidMin = Math.min(testSplit.mMidMin,
-								VectorUtils.vectorAxis(zone.minCorner(), axis));
-							testSplit.mMidMax = Math.max(testSplit.mMidMax,
-								VectorUtils.vectorAxis(zone.maxCornerExclusive(), axis));
-							testSplit.mMid.add(zone);
-						} else {
-							testSplit.mMore.add(zone);
-						}
-					}
-
-					testSplit.mPriority = Math.max(testSplit.mLess.size(), testSplit.mMore.size());
-					testSplit.mPriority = Math.max(testSplit.mPriority, testSplit.mMid.size());
-
+					ParentData testSplit = split(zones, axis, pivot);
 					if (testSplit.mPriority < bestSplit.mPriority) {
 						bestSplit = testSplit;
 						if (bestSplit.mPriority <= sufficientPriority) {
@@ -136,6 +129,51 @@ public class ZoneTreeParent extends ZoneTreeBase {
 			mMid = createZoneTree(bestSplit.mMid);
 			mMore = createZoneTree(bestSplit.mMore);
 		}
+	}
+
+	/*
+	 * Returns the median lower edge and the median upper edge of the zones on this axis.
+	 */
+	private static double[] medianPivots(List<ZoneFragment> zones, Axis axis) {
+		int count = zones.size();
+		double[] mins = new double[count];
+		double[] maxes = new double[count];
+		for (int i = 0; i < count; i++) {
+			ZoneFragment zone = zones.get(i);
+			mins[i] = VectorUtils.vectorAxis(zone.mPosition, axis);
+			maxes[i] = mins[i] + VectorUtils.vectorAxis(zone.mSize, axis);
+		}
+		Arrays.sort(mins);
+		Arrays.sort(maxes);
+		return new double[] {maxes[count / 2], mins[count / 2]};
+	}
+
+	/*
+	 * Sorts the fragments into less, middle and more around the pivot, and scores the split.
+	 */
+	private static ParentData split(List<ZoneFragment> zones, Axis axis, double pivot) {
+		ParentData result = new ParentData(axis);
+		result.mPivot = pivot;
+		result.mMidMin = Double.MAX_VALUE;
+		result.mMidMax = Double.MIN_VALUE;
+
+		for (ZoneFragment zone : zones) {
+			double min = VectorUtils.vectorAxis(zone.mPosition, axis);
+			double max = min + VectorUtils.vectorAxis(zone.mSize, axis);
+			if (pivot >= max) {
+				result.mLess.add(zone);
+			} else if (pivot >= min) {
+				result.mMidMin = Math.min(result.mMidMin, min);
+				result.mMidMax = Math.max(result.mMidMax, max);
+				result.mMid.add(zone);
+			} else {
+				result.mMore.add(zone);
+			}
+		}
+
+		result.mPriority = Math.max(result.mLess.size(), result.mMore.size());
+		result.mPriority = Math.max(result.mPriority, result.mMid.size());
+		return result;
 	}
 
 	@Override

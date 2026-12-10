@@ -46,7 +46,7 @@ public class ZoneFragment extends ZoneBase {
 
 		mParents.put(other.getNamespaceName(), zones);
 
-		mParentsAndEclipsed.put(other.getNamespaceName(), zones);
+		mParentsAndEclipsed.put(other.getNamespaceName(), new ArrayList<>(zones));
 
 		mValid = true;
 	}
@@ -107,17 +107,24 @@ public class ZoneFragment extends ZoneBase {
 		List<ZoneFragment> result = new ArrayList<>();
 
 		for (Axis axis : Axis.values()) {
-			@Nullable ZoneFragment lower;
-			@Nullable ZoneFragment upper;
+			@Nullable ZoneFragment lower = null;
+			@Nullable ZoneFragment upper = null;
+			double centerMin = VectorUtils.vectorAxis(centerZone.mPosition, axis);
+			double centerMax = centerMin + VectorUtils.vectorAxis(centerZone.mSize, axis);
 
-			// Add zones split from center, but not the center (overlap) itself
-			tempSplitResult = centerZone.splitAxis(otherMin, axis);
-			lower = tempSplitResult[0];
-			centerZone = tempSplitResult[1];
+			// Add zones split from center, but not the center (overlap) itself.
+			// Planes on the center's edge would only split off an empty zone, so they are skipped.
+			if (VectorUtils.vectorAxis(otherMin, axis) > centerMin) {
+				tempSplitResult = centerZone.splitAxis(otherMin, axis);
+				lower = tempSplitResult[0];
+				centerZone = tempSplitResult[1];
+			}
 
-			tempSplitResult = centerZone.splitAxis(otherMax, axis);
-			centerZone = tempSplitResult[0];
-			upper = tempSplitResult[1];
+			if (VectorUtils.vectorAxis(otherMax, axis) < centerMax) {
+				tempSplitResult = centerZone.splitAxis(otherMax, axis);
+				centerZone = tempSplitResult[0];
+				upper = tempSplitResult[1];
+			}
 
 			if (lower != null && lower.isValid()) {
 				result.add(lower);
@@ -129,33 +136,38 @@ public class ZoneFragment extends ZoneBase {
 
 		// If registering a new parent, it may be added now that the center zone is the size of the overlap.
 		if (includeOverlap) {
-			String newParentNamespaceName = newParent.getNamespaceName();
-			String newParentWorldRegex = newParent.getWorldRegex();
-
-			// If the center fragment is kept, the original parents take priority over the new parent
-			// Failing to do this would mean the fragment takes priority from the wrong zone
-			boolean addParent = true;
-			List<Zone> parentZones
-				= centerZone.mParents.computeIfAbsent(newParentNamespaceName, k -> new ArrayList<>());
-			for (Zone parentZone : parentZones) {
-				if (parentZone.getWorldRegex().equals(newParentWorldRegex)) {
-					addParent = false;
-					break;
-				}
-			}
-			if (addParent) {
-				parentZones.add(newParent);
-			}
-
-			// Track the new parent zone of the center fragment, even if it's eclipsed.
-			centerZone.mParentsAndEclipsed
-				.computeIfAbsent(newParentNamespaceName, k -> new ArrayList<>())
-				.add(newParent);
-
+			centerZone.addParent(newParent);
 			result.add(centerZone);
 		}
 
 		return result;
+	}
+
+	/*
+	 * Registers a new parent for this whole fragment, after the parents it already has.
+	 */
+	protected void addParent(Zone newParent) {
+		String newParentNamespaceName = newParent.getNamespaceName();
+		String newParentWorldRegex = newParent.getWorldRegex();
+
+		// The original parents take priority over the new parent
+		// Failing to do this would mean the fragment takes priority from the wrong zone
+		boolean addParent = true;
+		List<Zone> parentZones = mParents.computeIfAbsent(newParentNamespaceName, k -> new ArrayList<>());
+		for (Zone parentZone : parentZones) {
+			if (parentZone.getWorldRegex().equals(newParentWorldRegex)) {
+				addParent = false;
+				break;
+			}
+		}
+		if (addParent) {
+			parentZones.add(newParent);
+		}
+
+		// Track the new parent zone, even if it's eclipsed.
+		mParentsAndEclipsed
+			.computeIfAbsent(newParentNamespaceName, k -> new ArrayList<>())
+			.add(newParent);
 	}
 
 	public Map<String, List<Zone>> getParents() {
