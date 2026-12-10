@@ -61,16 +61,16 @@ cannot load until the logout's save is in.
 
 | Key | Holds |
 |---|---|
-| `<domain>:playerdata:<uuid>:data`, `:advancements`, `:scores`, `:plugins`, `:content`, `:history` | History lists, newest first. Every full save pushes one entry onto each, so index *n* of every list is the same save |
+| `<domain>:playerdata:<uuid>:data`, `:advancements`, `:scores`, `:stats`, `:plugins`, `:content`, `:history` | History lists, newest first. Every full save pushes one entry onto each, so index *n* of every list is the same save. For players who played before stats were stored in redis, the stats list is shorter, but its index *n* still refers to the same save as on the other lists |
 | `<domain>:playerdata:<uuid>:sharddata` | Hash: position and world per shard and world, outside the history |
 | `<domain>:session:<uuid>` | The session lease: the token of the session that may save, with a TTL |
 | `<domain>:session:<uuid>:writer` | The token of the last session that saved the player, kept an hour |
 | `<domain>:stash` | Hash of stashed saves, by name |
 | `<domain>:bungee:locations` | Hash: each player's last server, kept by the proxy |
 
-Rollback, stash and loadFromPlayer read every list at one index, so the lists must stay aligned.
-A full save is two Lua scripts on one connection: one writes playerdata, scores, plugin data,
-content, history and shard data together, the other advancements. Both check the lease first
+Rollback, stash get and loadFromPlayer read every list at one index, so the lists must stay aligned.
+A full save is three Lua scripts on one connection: one writes playerdata, scores, plugin data,
+content, history and shard data together, then one stats, then one advancements. Each checks the lease first
 (see Session leases). That connection is FIFO, so a player's saves commit in the order they were
 made.
 
@@ -172,8 +172,10 @@ sequenceDiagram
     S->>S: wait for the previous session here to finish
     S->>R: take the lease (waits for the previous holder anywhere)
     S->>S: expect this login, wait for any offline edit in flight
+    P->>D: ServerStatsDataLoadEvent (UUID only)
+    D->>R: read stats, handed to the server (a failure is remembered by UUID)
     P->>D: PlayerAdvancementDataLoadEvent
-    D->>S: sessionForLoad: new session, LOADING, takes the lease token
+    D->>S: sessionForLoad: new session, LOADING (failed, if its stats failed to load), takes the lease token
     D->>R: read advancements
     P->>S: PlayerLoginEvent: refuse if its session is not live
     Note over P: configuration phase
@@ -182,7 +184,7 @@ sequenceDiagram
     P->>S: PlayerJoinEvent
     S-->>S: next tick: PLAYING
     loop autosaves, API saves
-        P->>D: PlayerDataSaveEvent, then PlayerAdvancementDataSaveEvent
+        P->>D: PlayerDataSaveEvent, ServerStatsDataSaveEvent, then PlayerAdvancementDataSaveEvent
         D->>R: fenced write (tracked on the session)
     end
     P->>D: PlayerQuitEvent, then the final save
@@ -232,6 +234,37 @@ their own, before a datapack reload. Pushing that would leave an advancements en
 matching entry on the other lists, and every index into the history after it would pair the
 wrong saves. So the session remembers that the newest advancements entry is unpaired. Further
 lone advancements saves replace it, and so does the next full save's, which pairs it again.
+
+### Stats
+
+The stats events carry only a UUID (taken from the stats file name), not a `Player`:
+
+- **Loading.** The server loads stats while constructing the player, just before loading
+  advancements, so there is no session or `Player` yet. Stats are passed to the server exactly as
+  stored in redis. If the redis read fails, the advancement load that follows fails the new
+  session. Otherwise the player would play with whatever stats the server loaded instead, and
+  those would overwrite the ones in redis. Only a session that is still loading is failed this
+  way: another plugin reading an offline player's stats can leave a failed read behind, and that
+  must not fail a playing session on a later datapack reload. Those offline reads and fake
+  players load stats the same way as logins. Stats in redis that the server cannot parse are
+  passed to it anyway, same as advancements: the server logs the error, starts with empty stats,
+  and saves those.
+- **Saving.** A full save fires the stats save between the playerdata and advancements saves.
+  The playerdata save records whether it pushed, and the stats save pushes only if it did. This
+  keeps the lists aligned without the stats save looking up the session again. A stats save with
+  no playerdata save before it for the same UUID means another plugin is changing an offline
+  player's stats. That save is cancelled and throws, so the server log names the responsible
+  plugin (the caller itself sees no error). It is refused because the player may be on another
+  shard, and the entry would not match anything on the other lists. The advancements save ends
+  the full save; if no stats save happened during it (e.g. `stats.disable-saving` is set in
+  spigot.yml), an error is logged, since the stats history is falling behind.
+
+A player with no stats in redis loads the server's own stats file if one exists, and their first
+save copies it into redis. Those files were per shard, so only the stats from the first shard the
+player joins are kept; merging every shard's files into redis beforehand is up to the operator.
+Restoring a save that has no stats (one from before stats were stored in redis: a stash, a
+rollback past the start of the stats list, or an offline edit without stats) pushes the player's
+current stats again, so the stats list stays aligned with the others.
 
 ## Session leases
 
@@ -470,13 +503,20 @@ for a new version, run `javap -c` on the paperweight-mapped server jar (under
 `PlayerList` and the `Server*PacketListenerImpl` classes.
 
 - **Login.** AsyncPlayerPreLoginEvent fires on an async thread. Then, on the main thread, the
-  ServerPlayer is constructed, which loads advancements (PlayerAdvancementDataLoadEvent). Then
+  ServerPlayer is constructed, which loads stats (ServerStatsDataLoadEvent, from monumenta-mixins'
+  ServerStatsCounterMixin) and then advancements (PlayerAdvancementDataLoadEvent). The stats come
+  from `PlayerList.getPlayerStats`, which reuses the stats of a player already in the game with
+  the same UUID instead of loading them; pre-login has already disconnected any such player. Then
   PlayerLoginEvent fires. Then `PlayerList.disconnectAllPlayersWithProfile` kicks any player
   already in the game with the same UUID. That is too late, because the new player's
   advancements have already loaded, which is why pre-login closes an old connection itself. A
   configuration phase follows. Then `placeNewPlayer` runs: PlayerDataLoadEvent, the player
   becomes visible, then PlayerJoinEvent.
-- **Save.** `PlayerList.save` fires PlayerDataSaveEvent, then PlayerAdvancementDataSaveEvent.
+- **Save.** `PlayerList.save` fires PlayerDataSaveEvent, then ServerStatsDataSaveEvent, then
+  PlayerAdvancementDataSaveEvent. `Player#saveData` saves only the playerdata.
+- **Offline stats.** CraftOfflinePlayer's statistic methods, for a player not in the game,
+  construct a stats counter (firing the stats load), and its setters save it (firing the stats
+  save) outside any full save.
 - **Disconnect.** `PlayerList.remove` fires PlayerQuitEvent, saves the player synchronously, and
   removes them. Only after that does PlayerConnectionCloseEvent fire. So when a session ends,
   its final save has already been handed to redis.
@@ -497,4 +537,5 @@ for a new version, run `javap -c` on the paperweight-mapped server jar (under
   network has already stopped, so `onDisable` waits on every registered session.
 - **Datapack reload.** `reloadResources` saves each player's advancements on their own, reloads
   them (firing the advancement load again), then fires ServerResourcesReloadedEvent. The plugin
-  makes a full save at that event, which pairs the lone advancements entry.
+  makes a full save at that event, which pairs the lone advancements entry. Stats are not
+  touched.

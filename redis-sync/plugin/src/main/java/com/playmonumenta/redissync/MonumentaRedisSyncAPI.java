@@ -59,6 +59,8 @@ public class MonumentaRedisSyncAPI {
 		private String mContent;
 		private String mPluginData;
 		private String mHistory;
+		/* Null if the player has no stats saved yet */
+		private @Nullable String mStats = null;
 		/* Whether this was read from redis, and the newest history entry as it was then (null if there was none) */
 		private final boolean mWasRead;
 		private final @Nullable String mReadHistory;
@@ -135,6 +137,14 @@ public class MonumentaRedisSyncAPI {
 
 		public void setHistory(String history) {
 			this.mHistory = history;
+		}
+
+		public @Nullable String getStats() {
+			return mStats;
+		}
+
+		public void setStats(@Nullable String stats) {
+			this.mStats = stats;
 		}
 	}
 
@@ -393,6 +403,7 @@ public class MonumentaRedisSyncAPI {
 				conn.lindex(getRedisPluginDataPath(player), 0);
 				conn.lindex(getRedisContentPath(player), 0);
 				conn.lindex(getRedisHistoryPath(player), 0);
+				conn.lindex(getRedisStatsPath(player), 0);
 			}).whenComplete((readResult, readEx) -> {
 				if (readEx != null) {
 					MMLog.severe("Got exception while reading data for stash put for player '" + player.getName() + "'", readEx);
@@ -406,6 +417,8 @@ public class MonumentaRedisSyncAPI {
 				byte[] plugin = readResult.get(3);
 				byte[] content = Objects.requireNonNullElse(readResult.get(4), DEFAULT_CONTENT_BYTES);
 				byte[] history = readResult.get(5);
+				/* Stats are optional - players may not have any saved yet */
+				byte[] stats = readResult.get(6);
 
 				if (data == null || advance == null || score == null || plugin == null || history == null) {
 					MMLog.severe("Failed to retrieve player's data to stash for player '" + player.getName() + "'");
@@ -421,13 +434,19 @@ public class MonumentaRedisSyncAPI {
 					conn.hset(getStashPath(), saveName + "-plugins", plugin);
 					conn.hset(getStashPath(), saveName + "-content", content);
 					conn.hset(getStashPath(), saveName + "-history", history);
+					if (stats != null) {
+						conn.hset(getStashPath(), saveName + "-stats", stats);
+					} else {
+						/* Don't leave stats from an older stash with the same name */
+						conn.hdel(getStashPath(), saveName + "-stats");
+					}
 				})).whenComplete((writeResult, writeEx) -> {
 					if (writeEx != null) {
 						MMLog.severe("Got exception while committing stash data for player '" + player.getName() + "'", writeEx);
 						player.sendMessage(Component.text("Failed to save stash data: " + writeEx.getMessage(), NamedTextColor.RED));
 						return;
 					}
-					player.sendMessage(Component.text("Data, scores, advancements saved to stash successfully", NamedTextColor.GOLD));
+					player.sendMessage(Component.text("Data, scores, advancements, stats saved to stash successfully", NamedTextColor.GOLD));
 				});
 			});
 		}, true);
@@ -445,12 +464,13 @@ public class MonumentaRedisSyncAPI {
 			conn.hget(getStashPath(), saveName + "-plugins");
 			conn.hget(getStashPath(), saveName + "-content");
 			conn.hget(getStashPath(), saveName + "-history");
+			conn.hget(getStashPath(), saveName + "-stats");
 		}, missing, "stash@", Component.text("Loading stash data", NamedTextColor.GOLD), null);
 	}
 
 	/**
-	 * A data handoff: reads a saved state (the six fields {@code read} queues: data, advancements,
-	 * scores, plugin data, content, history) once {@code readAfter} completes, then has the proxy
+	 * A data handoff: reads a saved state (the seven fields {@code read} queues: data, advancements,
+	 * scores, plugin data, content, history, stats) once {@code readAfter} completes, then has the proxy
 	 * reconnect the player, and pushes it after their final save as they leave. If it is missing or
 	 * unreadable, {@code notify} is told and nothing else happens.
 	 *
@@ -483,6 +503,8 @@ public class MonumentaRedisSyncAPI {
 			byte[] plugin = readResult.get(3);
 			byte[] content = Objects.requireNonNullElse(readResult.get(4), DEFAULT_CONTENT_BYTES);
 			byte[] history = readResult.get(5);
+			/* Stats are optional: older saves and stashes don't have them, and then the player keeps their current stats */
+			byte[] stats = readResult.get(6);
 			if (data == null || advance == null || score == null || plugin == null || history == null) {
 				MMLog.warning("No " + what + " to load for player '" + to.getName() + "'");
 				notify.sendMessage(missing);
@@ -500,6 +522,12 @@ public class MonumentaRedisSyncAPI {
 				.push(getRedisPluginDataPath(to), plugin)
 				.push(getRedisContentPath(to), content)
 				.push(getRedisHistoryPath(to), (historyPrefix + new String(history, StandardCharsets.UTF_8)).getBytes(StandardCharsets.UTF_8));
+			if (stats != null) {
+				write.push(getRedisStatsPath(to), stats);
+			} else {
+				/* Written after the final save, so this is the stats the player left with; pushed again to keep the stats list lined up with the others */
+				write.pushHeadAgain(getRedisStatsPath(to));
+			}
 			PlayerSession.Replacement replacement = new PlayerSession.Replacement(what, write, writeEx -> {
 				if (writeEx != null) {
 					tell(notify, Component.text("Failed to load " + what + " for " + to.getName() + ": " + writeEx.getMessage(), NamedTextColor.RED));
@@ -668,6 +696,7 @@ public class MonumentaRedisSyncAPI {
 			conn.lindex(getRedisPluginDataPath(player), index);
 			conn.lindex(getRedisContentPath(player), index);
 			conn.lindex(getRedisHistoryPath(player), index);
+			conn.lindex(getRedisStatsPath(player), index);
 		}, Component.text("Failed to retrieve player's rollback data", NamedTextColor.RED), "rollback@",
 			Component.text("Your player data is being rolled back", NamedTextColor.GOLD),
 			Component.text("Player " + player.getName() + " rolled back successfully", NamedTextColor.GREEN));
@@ -682,6 +711,7 @@ public class MonumentaRedisSyncAPI {
 			conn.lindex(getRedisPluginDataPath(loadFrom), index);
 			conn.lindex(getRedisContentPath(loadFrom), index);
 			conn.lindex(getRedisHistoryPath(loadFrom), index);
+			conn.lindex(getRedisStatsPath(loadFrom), index);
 		}, Component.text("Failed to retrieve player's data to load", NamedTextColor.RED), "loadfrom@" + loadFrom.getName() + "@",
 			Component.text("Loading data from player " + loadFrom.getName() + " at index " + index, NamedTextColor.GOLD), null);
 	}
@@ -885,6 +915,14 @@ public class MonumentaRedisSyncAPI {
 
 	public static String getRedisScoresPath(UUID uuid) {
 		return String.format("%s:playerdata:%s:scores", CommonConfig.getServerDomain(), uuid.toString());
+	}
+
+	public static String getRedisStatsPath(Player player) {
+		return getRedisStatsPath(player.getUniqueId());
+	}
+
+	public static String getRedisStatsPath(UUID uuid) {
+		return String.format("%s:playerdata:%s:stats", CommonConfig.getServerDomain(), uuid.toString());
 	}
 
 	public static String getStashPath() {
@@ -1226,7 +1264,8 @@ public class MonumentaRedisSyncAPI {
 	/** Future returns non-null if successfully loaded data, null on error */
 	@Nullable
 	private static RedisPlayerData transformPlayerData(UUID uuid,
-		byte[] data, byte[] advancementsBytes, byte[] scoresBytes, byte[] pluginDataBytes, byte[] contentBytes, byte[] historyBytes) {
+		byte[] data, byte[] advancementsBytes, byte[] scoresBytes, byte[] pluginDataBytes, byte[] contentBytes, byte[] historyBytes,
+		byte[] statsBytes) {
 		if (data == null) {
 			MMLog.warning("Failed to retrieve player data; likely player didn't make it past the tutorial");
 			return null;
@@ -1274,8 +1313,13 @@ public class MonumentaRedisSyncAPI {
 				history = new String(historyBytes, StandardCharsets.UTF_8);
 			}
 
-			return new RedisPlayerData(uuid, DataEventListener.getAdapter().retrieveSaveData(data, new JsonObject()), advancements, scores, pluginData, content, history,
+			RedisPlayerData playerData = new RedisPlayerData(uuid, DataEventListener.getAdapter().retrieveSaveData(data, new JsonObject()), advancements, scores, pluginData, content, history,
 				true, historyBytes == null ? null : history);
+			/* Stats are optional - players may not have any saved yet */
+			if (statsBytes != null) {
+				playerData.setStats(new String(statsBytes, StandardCharsets.UTF_8));
+			}
+			return playerData;
 		} catch (Exception e) {
 			MMLog.severe("Failed to parse player data", e);
 			return null;
@@ -1295,8 +1339,9 @@ public class MonumentaRedisSyncAPI {
 			conn.lindex(getRedisPluginDataPath(uuid), 0);
 			conn.lindex(getRedisContentPath(uuid), 0);
 			conn.lindex(getRedisHistoryPath(uuid), 0);
+			conn.lindex(getRedisStatsPath(uuid), 0);
 		}).thenApply(result -> transformPlayerData(uuid,
-			result.get(0), result.get(1), result.get(2), result.get(3), result.get(4), result.get(5)));
+			result.get(0), result.get(1), result.get(2), result.get(3), result.get(4), result.get(5), result.get(6)));
 	}
 
 	/**
@@ -1343,16 +1388,21 @@ public class MonumentaRedisSyncAPI {
 	/*
 	 * Pushes an offline write onto every history list, but only if the newest history entry is still
 	 * the one expected. The check and push are one step, so nothing can save in between.
-	 * KEYS: data, advancements, scores, plugin data, content, history, session lease. ARGV 1-6: the
-	 * values; 7: "any", "none" (the history must be empty) or "is" (it must be ARGV 8). Returns 1 if
-	 * written, 0 if the history moved on, 2 if the player holds a session lease (is online somewhere).
+	 * KEYS: data, advancements, scores, plugin data, content, history, session lease, stats. ARGV 1-6:
+	 * the values; 7: "any", "none" (the history must be empty) or "is" (it must be ARGV 8); 9: the
+	 * stats, or empty to push the current stats again (if there are any), keeping the stats list lined
+	 * up. Returns 1 if written, 0 if the history moved on, 2 if the player holds a session lease (is
+	 * online somewhere).
 	 */
 	private static final String OFFLINE_WRITE_SCRIPT = """
 		if redis.call('EXISTS', KEYS[7]) == 1 then return 2 end
 		local newest = redis.call('LINDEX', KEYS[6], 0)
 		if ARGV[7] == 'none' and newest then return 0 end
 		if ARGV[7] == 'is' and newest ~= ARGV[8] then return 0 end
+		local stats = ARGV[9]
+		if stats == '' then stats = redis.call('LINDEX', KEYS[8], 0) end
 		for i = 1, 6 do redis.call('LPUSH', KEYS[i], ARGV[i]) end
+		if stats then redis.call('LPUSH', KEYS[8], stats) end
 		return 1
 		""";
 
@@ -1386,10 +1436,11 @@ public class MonumentaRedisSyncAPI {
 			try (RedisAPI.BorrowedCommands<String, byte[]> conn = RedisAPI.borrowStringBytes()) {
 				written = conn.eval(OFFLINE_WRITE_SCRIPT, ScriptOutputType.INTEGER,
 					new String[] {getRedisDataPath(uuid), getRedisAdvancementsPath(uuid), getRedisScoresPath(uuid),
-						getRedisPluginDataPath(uuid), getRedisContentPath(uuid), getRedisHistoryPath(uuid), SessionLease.key(uuid)},
+						getRedisPluginDataPath(uuid), getRedisContentPath(uuid), getRedisHistoryPath(uuid), SessionLease.key(uuid), getRedisStatsPath(uuid)},
 					splitData.getData(), data.getAdvancements().getBytes(StandardCharsets.UTF_8), data.getScores().getBytes(StandardCharsets.UTF_8),
 					data.getPluginData().getBytes(StandardCharsets.UTF_8), data.getContent().getBytes(StandardCharsets.UTF_8),
-					history.getBytes(StandardCharsets.UTF_8), mode.getBytes(StandardCharsets.UTF_8), expected);
+					history.getBytes(StandardCharsets.UTF_8), mode.getBytes(StandardCharsets.UTF_8), expected,
+					Objects.requireNonNullElse(data.getStats(), "").getBytes(StandardCharsets.UTF_8));
 			}
 			written.toCompletableFuture().whenComplete((pushed, ex) -> {
 				if (ex != null) {
