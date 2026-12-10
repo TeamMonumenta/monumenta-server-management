@@ -17,6 +17,7 @@ import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextDecoration;
 import org.bukkit.Sound;
+import org.bukkit.SoundCategory;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 import org.jetbrains.annotations.Nullable;
@@ -82,7 +83,7 @@ public class ChannelSettings {
 		}
 
 		public void playSound(Player player) {
-			player.playSound(player.getLocation(), mSound, mVolume, mPitch);
+			player.playSound(player.getLocation(), mSound, SoundCategory.PLAYERS, mVolume, mPitch);
 		}
 
 		public JsonObject toJson() {
