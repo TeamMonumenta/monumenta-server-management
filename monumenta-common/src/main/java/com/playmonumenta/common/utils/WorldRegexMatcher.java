@@ -48,8 +48,10 @@ public class WorldRegexMatcher {
 	}
 
 	public void onUnloadWorld(World world) {
-		mWorldPatternMatches.remove(world.getName())
-			.forEach(p -> Objects.requireNonNull(mPatternWorldMatches.get(p)).remove(world.getName()));
+		Set<String> matches = mWorldPatternMatches.remove(world.getName());
+		if (matches != null) {
+			matches.forEach(p -> Objects.requireNonNull(mPatternWorldMatches.get(p)).remove(world.getName()));
+		}
 	}
 
 	// Only works for the patterns provided at matcher instantiation

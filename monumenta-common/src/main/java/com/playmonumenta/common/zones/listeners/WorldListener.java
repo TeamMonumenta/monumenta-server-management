@@ -5,7 +5,7 @@ import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerQuitEvent;
-import org.bukkit.event.world.WorldLoadEvent;
+import org.bukkit.event.world.WorldInitEvent;
 import org.bukkit.event.world.WorldUnloadEvent;
 
 public class WorldListener implements Listener {
@@ -15,8 +15,12 @@ public class WorldListener implements Listener {
 		mPlugin = plugin;
 	}
 
+	/*
+	 * Init, not load: Paper runs queued tasks while it creates a world, between the two events, and a player
+	 * joining in one of those tasks can already be in the new world and asking about its zones
+	 */
 	@EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
-	public void worldLoadEvent(WorldLoadEvent event) {
+	public void worldInitEvent(WorldInitEvent event) {
 		mPlugin.mZoneManager.onLoadWorld(event.getWorld());
 	}
 
