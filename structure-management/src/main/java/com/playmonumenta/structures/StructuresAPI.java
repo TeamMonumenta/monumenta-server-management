@@ -380,7 +380,7 @@ public class StructuresAPI {
 			shiftedRegion.shift(clipboardAddOffset.multiply(-1, -1, -1));
 			shiftedRegion.shift(to);
 
-			/* Set of positions (relative to the clipboard / origin) that should not be overwritten when pasting */
+			/* Set of clipboard positions that should not be overwritten when pasting */
 			final LongSet noLoadPositions = new LongOpenHashSet();
 
 			// filter for preprocessing chunks
@@ -400,10 +400,7 @@ public class StructuresAPI {
 						continue;
 					}
 
-					final int relX = state.getX() - to.x();
-					final int relY = state.getY() - to.y();
-					final int relZ = state.getZ() - to.z();
-					noLoadPositions.add(compressToLong(relX, relY, relZ));
+					noLoadPositions.add(compressToLong(relPos.x(), relPos.y(), relPos.z()));
 				}
 
 				if (includeEntities) {
