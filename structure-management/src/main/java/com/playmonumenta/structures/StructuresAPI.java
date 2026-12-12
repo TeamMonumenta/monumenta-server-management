@@ -60,7 +60,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 public class StructuresAPI {
-	public static final String FORMAT = "sponge";
+	public static final String FORMAT = "fast.2";
 
 	/**
 	 * Convenience function to combine both loadStructure() and pasteStructure() into one operation.
@@ -366,8 +366,8 @@ public class StructuresAPI {
 			final BlockVector3 size = sourceRegion.getMaximumPoint().subtract(sourceRegion.getMinimumPoint());
 			final org.bukkit.World world = pasteLoc.getWorld();
 			final BlockVector3 to = BlockVector3.at(pasteLoc.getBlockX(), pasteLoc.getBlockY(), pasteLoc.getBlockZ());
-			final Vector pos1 = new Vector(to.getX(), to.getY(), (double)to.getZ());
-			final Vector pos2 = pos1.clone().add(new Vector(size.getX() + 1, size.getY() + 1, size.getZ() + 1));
+			final Vector pos1 = new Vector(to.x(), to.y(), (double)to.z());
+			final Vector pos2 = pos1.clone().add(new Vector(size.x() + 1, size.y() + 1, size.z() + 1));
 			final BoundingBox box = new BoundingBox(pos1.getX(), pos1.getY(), pos1.getZ(), pos2.getX(), pos2.getY(), pos2.getZ());
 
 			/*
@@ -376,7 +376,7 @@ public class StructuresAPI {
 			 */
 			final Region shiftedRegion = clipboard.getRegion().clone();
 			final BlockVector3 clipboardAddOffset = shiftedRegion.getMinimumPoint();
-			final Vector clipboardAddOffsetVec = new Vector(clipboardAddOffset.getX(), clipboardAddOffset.getY(), clipboardAddOffset.getZ());
+			final Vector clipboardAddOffsetVec = new Vector(clipboardAddOffset.x(), clipboardAddOffset.y(), clipboardAddOffset.z());
 			shiftedRegion.shift(clipboardAddOffset.multiply(-1, -1, -1));
 			shiftedRegion.shift(to);
 
@@ -400,9 +400,9 @@ public class StructuresAPI {
 						continue;
 					}
 
-					final int relX = state.getX() - to.getX();
-					final int relY = state.getY() - to.getY();
-					final int relZ = state.getZ() - to.getZ();
+					final int relX = state.getX() - to.x();
+					final int relY = state.getY() - to.y();
+					final int relZ = state.getZ() - to.z();
 					noLoadPositions.add(compressToLong(relX, relY, relZ));
 				}
 
@@ -452,7 +452,7 @@ public class StructuresAPI {
 
 								if (newBlockType == null || !newBlockType.equals(BlockTypes.STRUCTURE_VOID)) {
 									// This position is not in structure void in the clipboard
-									if (!noLoadPositions.contains(compressToLong(position.getBlockX(), position.getBlockY(), position.getBlockZ()))) {
+									if (!noLoadPositions.contains(compressToLong(position.x(), position.y(), position.z()))) {
 										// This position is not in the list of blocks that should not be overwritten
 										return true;
 									}
@@ -542,7 +542,7 @@ public class StructuresAPI {
 
 		/* Load all the chunks in the region and run the chunk consumer */
 		for (final BlockVector2 chunkCoords : chunks) {
-			world.getChunkAtAsync(chunkCoords.getX(), chunkCoords.getZ(), chunkConsumer);
+			world.getChunkAtAsync(chunkCoords.x(), chunkCoords.z(), chunkConsumer);
 		}
 
 		new BukkitRunnable() {
@@ -597,7 +597,7 @@ public class StructuresAPI {
 					CHUNK_TICKET_REFERENCE_COUNT.put(key, references - 1);
 				}
 			};
-			world.getChunkAtAsync(chunkCoords.getX(), chunkCoords.getZ(), consumer);
+			world.getChunkAtAsync(chunkCoords.x(), chunkCoords.z(), consumer);
 		}
 	}
 
