@@ -12,6 +12,7 @@ import com.playmonumenta.redissync.event.PlayerSessionEndEvent;
 import com.playmonumenta.redissync.event.UpdateAvailableContentIdsEvent;
 import com.playmonumenta.worlds.common.MMLog;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -105,7 +106,15 @@ public class WorldManagementListener implements Listener {
 		}
 	}
 
-	public final Map<UUID, String> mHackJoinWorldFix = new HashMap<>();
+	/*
+	 * World each player is being placed into while they log in, from PlayerSpawnLocationEvent until PlayerJoinEvent.
+	 * On 1.20.4 both events fire in the same synchronous call (PlayerList.placeNewPlayer), which also adds the player
+	 * to the world, so the unload task can never see an entry here.
+	 * Upgrading: newer Paper chooses the spawn location during the configuration phase (AsyncPlayerSpawnLocationEvent,
+	 * off the main thread), possibly ticks before the player is in the world. If the join world is chosen there, this
+	 * must be redone: thread safe, and keeping the world recorded until the player is actually in it.
+	 */
+	public final Map<UUID, String> mJoiningPlayerWorlds = new HashMap<>();
 
 	// TODO: replace with PlayerSpawnLocationEvent
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
@@ -166,8 +175,6 @@ public class WorldManagementListener implements Listener {
 		}
 	}
 
-	// FIXME: replace with configuration phase aware code
-	// (Async)PlayerSpawnLocationEvent is the earliest event that you can access the player object
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
 	public void playerInitialSpawnEvent(PlayerSpawnLocationEvent event) {
 		// get world
@@ -178,7 +185,12 @@ public class WorldManagementListener implements Listener {
 		}
 		final var uuid = event.getPlayer().getUniqueId();
 		final var name = world.getName();
-		mHackJoinWorldFix.put(uuid, name);
+		mJoiningPlayerWorlds.put(uuid, name);
+	}
+
+	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = false)
+	public void playerJoinedEvent(PlayerJoinEvent event) {
+		mJoiningPlayerWorlds.remove(event.getPlayer().getUniqueId());
 	}
 
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
@@ -250,7 +262,7 @@ public class WorldManagementListener implements Listener {
 	/* Every connection past login ends here, including one that never got as far as joining */
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
 	public void playerSessionEndEvent(PlayerSessionEndEvent event) {
-		mHackJoinWorldFix.remove(event.getPlayer().getUniqueId());
+		mJoiningPlayerWorlds.remove(event.getPlayer().getUniqueId());
 	}
 
 	@EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
@@ -388,11 +400,16 @@ public class WorldManagementListener implements Listener {
 			Map<UUID, Integer> worldIdleTimes = new HashMap<>();
 
 			mUnloadTask = Bukkit.getScheduler().runTaskTimer(mPlugin, () -> {
+				// Dead players are left out of World.getPlayers() until they respawn
+				Set<World> occupiedWorlds = new HashSet<>();
+				for (Player player : Bukkit.getOnlinePlayers()) {
+					occupiedWorlds.add(player.getWorld());
+				}
 				List<World> worlds = Bukkit.getWorlds();
 				for (int i = 1; i < worlds.size(); i++) { // Ignore the primary world
 					World world = worlds.get(i);
 
-					if (!world.getPlayers().isEmpty()) {
+					if (!world.getPlayers().isEmpty() || occupiedWorlds.contains(world)) {
 						worldIdleTimes.put(world.getUID(), 0);
 					} else {
 						int idleTime = worldIdleTimes.getOrDefault(world.getUID(), 0) + 200;
