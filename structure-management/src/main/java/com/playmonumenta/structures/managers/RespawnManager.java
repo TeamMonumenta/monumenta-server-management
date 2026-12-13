@@ -152,7 +152,7 @@ public class RespawnManager {
 			mPlugin, mWorld, extraRadius, configLabel,
 			name, Collections.singletonList(path), loadPos,
 			respawnTime, respawnTime, null, null,
-			null, null, null,null
+			null, null, null, null
 		).thenApply((structure) -> {
 			mRespawns.put(configLabel, structure);
 			mPlugin.saveConfig();
