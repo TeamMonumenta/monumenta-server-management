@@ -47,6 +47,22 @@ public class SpawnerBreakTrigger {
 
 	}
 
+	public static SpawnerBreakTrigger fromConfig(@Nullable Map<String, Object> config) throws Exception {
+		if (config == null) {
+			throw new NullPointerException("Got null config");
+		}
+		if (!(config.get("spawner_count") instanceof Integer)) { // needs to be Int
+			throw new Exception("Invalid spawner_count");
+		} else if (!(config.get("scripted_quests_component") instanceof String)) { // needs to be String
+			throw new Exception("Invalid scripted_quests_component");
+		}
+
+		int countRemaining = config.get("spawner_count_remaining") == null ?
+			(int) config.get("spawner_count") : (int) config.get("spawner_count_remaining");
+		return new SpawnerBreakTrigger((int) config.get("spawner_count"), countRemaining,
+			(String) config.get("scripted_quests_component"));
+	}
+
 	public SpawnerBreakTrigger(int spawnerCount, int spawnerCountRemaining,
 	                           String questComponentStr) throws Exception {
 		mScriptedQuestsPlugin = (com.playmonumenta.scriptedquests.Plugin)Bukkit.getPluginManager().getPlugin("ScriptedQuests");
