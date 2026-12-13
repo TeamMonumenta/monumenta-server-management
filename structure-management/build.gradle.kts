@@ -15,7 +15,10 @@ repositories {
 dependencies {
     compileOnly(libs.monumenta.common)
     compileOnly(libs.log4j.core)
-    compileOnly(libs.fawe.core)
+    compileOnly(libs.fawe.core) {
+        exclude(group = "com.sk89q", module = "jchronic")
+        exclude(group = "com.sk89q.lib", module = "jlibnoise")
+    }
     compileOnly(libs.fawe.bukkit) {
         isTransitive = false
     }

@@ -65,7 +65,7 @@ public class ForceloadLazy {
 			if (!first) {
 				msg.append(", ");
 			}
-			msg.append("[").append(chunkCoords.getX()).append(", ").append(chunkCoords.getZ()).append("]");
+			msg.append("[").append(chunkCoords.x()).append(", ").append(chunkCoords.z()).append("]");
 			first = false;
 		}
 		final String sendMessage = msg.toString();
@@ -89,7 +89,7 @@ public class ForceloadLazy {
 		};
 
 		for (final BlockVector2 chunkCoords : chunks) {
-			from.getWorld().getChunkAtAsync(chunkCoords.getX(), chunkCoords.getZ(), chunkConsumer);
+			from.getWorld().getChunkAtAsync(chunkCoords.x(), chunkCoords.z(), chunkConsumer);
 		}
 	}
 }
