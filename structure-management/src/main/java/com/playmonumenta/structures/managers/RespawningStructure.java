@@ -570,7 +570,9 @@ public class RespawningStructure implements Comparable<RespawningStructure> {
 
 	private static Map<String, Object> configToMap(ConfigurationSection config) {
 		Map<String, Object> map = new LinkedHashMap<>();
-		if (config == null) {return map;}
+		if (config == null) {
+			return map;
+		}
 		for (String key : config.getKeys(false)) {
 			map.put(key, config.get(key));
 		}
