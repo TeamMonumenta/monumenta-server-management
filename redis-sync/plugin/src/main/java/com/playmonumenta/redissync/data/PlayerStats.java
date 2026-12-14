@@ -68,7 +68,7 @@ public final class PlayerStats {
 			if (isTimeSince(namespace, stat)) {
 				namespaceTruth.put(stat, value);
 			} else {
-				/* No baseline: the server started counting this stat from 0 */
+				/* What the server counted since the baseline (from 0 if there is none) */
 				long counted = value - baseline.getOrDefault(namespace, Map.of()).getOrDefault(stat, 0);
 				namespaceTruth.merge(stat, counted, Long::sum);
 			}
