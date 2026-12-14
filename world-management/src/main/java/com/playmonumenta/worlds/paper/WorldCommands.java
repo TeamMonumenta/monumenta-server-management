@@ -332,8 +332,15 @@ public class WorldCommands {
 	}
 
 	private static void forceWorld(CommandSender sender, Player player, String worldName) {
-		// Important - need to save the player's location data on the existing world
-		player.saveData();
+		// Important - need to save the player's location data on the existing world. A full save, so
+		// that every redis history list gets an entry (Player#saveData skips advancements and stats)
+		try {
+			MonumentaRedisSyncAPI.savePlayer(player);
+		} catch (Exception ex) {
+			sender.sendMessage(Component.text(ex.getMessage(), NamedTextColor.RED));
+			MMLog.severe("Failed to save player before forcing them to a world", ex);
+			return;
+		}
 		Bukkit.getScheduler().runTaskLater(WorldManagementPlugin.getInstance(), () -> {
 			try {
 				World newWorld = MonumentaWorldManagementAPI.ensureWorldLoaded(worldName, null);

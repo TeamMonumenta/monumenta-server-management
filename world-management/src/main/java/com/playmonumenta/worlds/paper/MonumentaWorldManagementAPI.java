@@ -108,8 +108,9 @@ public class MonumentaWorldManagementAPI {
 		// Remember the player's previous world for later
 		World oldWorld = player.getWorld();
 
-		// Important - need to save the player's location data on the existing world
-		player.saveData();
+		// Important - need to save the player's location data on the existing world. A full save, so
+		// that every redis history list gets an entry (Player#saveData skips advancements and stats)
+		MonumentaRedisSyncAPI.savePlayer(player);
 
 		// Figure out what world the player would sort to
 		World newWorld = listener.getSortWorld(player);
