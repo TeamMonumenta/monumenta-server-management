@@ -20,7 +20,6 @@ import static com.playmonumenta.redissync.RedisSyncTestHarness.CUSTOM_STATS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -146,54 +145,50 @@ public class StatsTest {
 
 	/**
 	 * CraftOfflinePlayer's stat methods load a player's stats when they are not online here, and
-	 * its setters save them right back. The read is served from redis, clamped rather than wrapped
-	 * since nothing will count from it. The save is refused with an exception: this shard does not
-	 * own the data, and the entry would not match the other lists.
+	 * its setters save them right back. Neither is supported: the read gets nothing from redis (the
+	 * server falls back to its own file), and the save is discarded.
 	 */
 	@Test
-	void statsOfAPlayerNotOnlineAreReadButNeverSaved(RedisSyncTestHarness harness) throws Exception {
+	void statsOfAPlayerNotOnlineAreNeitherReadNorSaved(RedisSyncTestHarness harness) throws Exception {
 		TestPlayer saved = harness.savedAndLeft("Tester", 3);
 		setSavedStat(harness, saved, JUMP, 5_000_000_000L);
 		harness.tick(2);
 		UUID uuid = saved.getUniqueId();
 
 		JsonObject read = harness.offlineStats(uuid);
-		assertEquals((long) Integer.MAX_VALUE, RedisSyncTestHarness.statIn(read, CUSTOM_STATS, JUMP), "clamped");
-		assertEquals(3L, RedisSyncTestHarness.statIn(read, CUSTOM_STATS, RedisSyncTestHarness.PROGRESS_STAT));
+		assertEquals(TestVersionAdapter.emptyStats(), read, "the server's own (empty) stats, not redis's");
 
 		RedisSyncTestHarness.putStat(read, CUSTOM_STATS, JUMP, 1);
 		ServerStatsDataSaveEvent save = new ServerStatsDataSaveEvent(TestVersionAdapter.statsFile(uuid), read.toString());
-		assertThrows(IllegalStateException.class, () -> harness.callEvent(save));
-		assertTrue(save.isCancelled(), "also not written to the server's own file");
+		harness.callEvent(save);
+		assertTrue(save.isCancelled(), "not written to the server's own file either");
 		harness.awaitPluginCommandsExecuted();
 		assertEquals(1, harness.redisListLength(MonumentaRedisSyncAPI.getRedisStatsPath(uuid)));
 
-		/* The read left nothing behind for the next login to trip over */
+		/* Nothing left behind for the next login to trip over */
 		TestPlayer player = harness.join("Tester");
 		assertEquals(3, harness.progress(player), "the next login loads as usual");
 		assertEquals((int) (5_000_000_000L % TWO_TO_THE_30), harness.stat(player, CUSTOM_STATS, JUMP));
 	}
 
-	/** A stats save that is not part of a full save is refused even for a player who is online */
+	/** A stats save that is not part of a full save is not pushed, even for a player who is online */
 	@Test
-	void statsSaveOutsideAFullSaveIsRefused(RedisSyncTestHarness harness) throws Exception {
+	void statsSaveOutsideAFullSaveIsNotPushed(RedisSyncTestHarness harness) throws Exception {
 		TestPlayer player = harness.join("Tester");
 		harness.setProgress(player, 5);
 		ServerStatsDataSaveEvent save = new ServerStatsDataSaveEvent(TestVersionAdapter.statsFile(player.getUniqueId()),
 			harness.getAdapter().getLiveStats(player).toString());
-		assertThrows(IllegalStateException.class, () -> harness.callEvent(save));
+		harness.callEvent(save);
+		assertTrue(save.isCancelled());
 
 		MonumentaRedisSyncAPI.savePlayer(player);
 		harness.awaitSaved(player);
 		assertEquals(List.of(5), harness.savedProgressHistory(player), "only the full save is in the history");
 	}
 
-	/**
-	 * NPC plugins construct fake players, which load stats like any other but are never saved. They
-	 * get values clamped rather than wrapped, since nothing counts from them.
-	 */
+	/** NPC plugins construct fake players, which load stats like any other but are never saved. They get nothing from redis. */
 	@Test
-	void fakePlayersStatsAreClamped(RedisSyncTestHarness harness) throws Exception {
+	void fakePlayersGetNoStatsFromRedis(RedisSyncTestHarness harness) throws Exception {
 		TestPlayer saved = harness.savedAndLeft("Tester", 3);
 		setSavedStat(harness, saved, JUMP, 5_000_000_000L);
 		harness.tick(2);
@@ -201,7 +196,7 @@ public class StatsTest {
 		TestPlayer npc = harness.newPlayer("Tester");
 		JsonObject stats = harness.offlineStats(npc.getUniqueId());
 		harness.callEvent(new PlayerAdvancementDataLoadEvent(npc, new File("unused-in-tests")));
-		assertEquals((long) Integer.MAX_VALUE, RedisSyncTestHarness.statIn(stats, CUSTOM_STATS, JUMP));
+		assertEquals(TestVersionAdapter.emptyStats(), stats);
 		assertNull(PlayerSessions.getShardData(npc.getUniqueId()), "no session was kept");
 		MonumentaRedisSyncAPI.savePlayer(npc);
 		harness.awaitPluginCommandsExecuted();
@@ -213,22 +208,16 @@ public class StatsTest {
 	}
 
 	/**
-	 * A failed stats read by another plugin for a player already on this shard must not fail the
-	 * player's session, including on a later datapack reload, whose advancement load has no stats
-	 * load before it.
+	 * A stats load by another plugin for a player already on this shard leaves their session alone,
+	 * including on a later datapack reload, whose advancement load has no stats load before it.
 	 */
 	@Test
-	void failedStatsReadDoesNotFailAPlayingSession(RedisSyncTestHarness harness) throws Exception {
+	void statsLoadOutsideALoginLeavesAPlayingSessionAlone(RedisSyncTestHarness harness) throws Exception {
 		TestPlayer player = harness.join("Tester");
 		harness.setProgress(player, 5);
-		String statsPath = MonumentaRedisSyncAPI.getRedisStatsPath(player);
 		MonumentaRedisSyncAPI.savePlayer(player);
 		harness.awaitSaved(player);
-		harness.redisRename(statsPath, statsPath + ".good");
-		harness.redisBreakKey(statsPath);
 		harness.offlineStats(player.getUniqueId());
-		harness.redisDelete(statsPath);
-		harness.redisRename(statsPath + ".good", statsPath);
 
 		harness.reloadDatapacks();
 		harness.tick(2);
@@ -278,7 +267,8 @@ public class StatsTest {
 
 		ServerStatsDataSaveEvent stray = new ServerStatsDataSaveEvent(TestVersionAdapter.statsFile(player.getUniqueId()),
 			harness.getAdapter().getLiveStats(player).toString());
-		assertThrows(IllegalStateException.class, () -> harness.callEvent(stray), "not treated as part of the earlier full save");
+		/* Not treated as part of the earlier full save: the stats history below has only the next full save */
+		harness.callEvent(stray);
 
 		harness.setProgress(player, 6);
 		MonumentaRedisSyncAPI.savePlayer(player);

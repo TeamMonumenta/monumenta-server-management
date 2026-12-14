@@ -218,11 +218,10 @@ section is what other plugins can rely on.
   stats from the first shard the player joins are kept, unless they are merged into redis
   beforehand. Changes are counted as deltas: `Player#setStatistic` to a lower value, on a stat at
   or past 2^30, subtracts rather than sets.
-- **Stats of players not online here** (`OfflinePlayer#getStatistic` and similar) are read from
-  redis, clamped to what an int can hold (wrapped, as for a login, while their login here is
-  expected; the server's own file if redis has none). Changes to them (`OfflinePlayer#incrementStatistic` and
-  similar) are never saved. Instead an exception is thrown, which the server catches and logs with
-  a stack trace naming the responsible plugin; the caller itself sees no error.
+- **Stats of players not online here are not supported.** `OfflinePlayer#getStatistic` and
+  similar get nothing from redis (the server reads its own stats file, if any), and changes
+  (`OfflinePlayer#incrementStatistic` and similar) are discarded and logged with a stack trace
+  naming the responsible plugin; the caller itself sees no error.
 - **Restoring data from before stats were saved** (a stash, rollback or offline edit with no
   stats) keeps the player's current stats. So does a full save with no stats save in it
   (`stats.disable-saving` in spigot.yml), or one whose stats can't be processed, which is logged:
@@ -263,8 +262,6 @@ section is what other plugins can rely on.
   never torn across the main lists.
 - **stashPut** stashes the newest save once its own save has committed. If the player saves
   again before then, the stash is of that later save.
-- **Reading the stats of players not online here** blocks the main thread on a redis read each
-  time the server builds their stats, which `OfflinePlayer#getStatistic` does on every call.
 - **Shutdown without monumenta-mixins.** Vanilla Paper disables plugins before it saves the
   players still online, so that save goes to disk, not redis.
 - **Server player files are never removed.** A player with no data of a given type in redis
@@ -328,7 +325,7 @@ constructors and `MonumentaRedisSync.registerPlayerDataListeners`.
 | `DataHandoffTest` | stash get, rollback and loadFromPlayer: read first, replacement pushed after the final save, timeouts |
 | `ShutdownTest` | everything in flight at shutdown commits: final saves, the saves of players still online, other API writes, a pending rollback |
 | `OfflineEditTest` | offline edits never bury newer progress |
-| `StatsTest` | 64-bit stats across loads and saves, offline stats, fake players, players with no stats in redis, stats saves outside a full save |
+| `StatsTest` | 64-bit stats across loads and saves, offline stats and fake players getting nothing, players with no stats in redis, stats saves outside a full save |
 | `PlayerStatsTest` | the 64-bit stats arithmetic, without a server |
 | `LifecycleFuzzTest` | random sequences of all of the above, checked against a model of the save history |
 

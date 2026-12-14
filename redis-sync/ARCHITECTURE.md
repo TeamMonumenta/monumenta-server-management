@@ -254,17 +254,16 @@ The stats events carry only a UUID (taken from the stats file name), not a `Play
   with nothing to take (loading or parsing failed, or no stats load came first) fails as it starts.
   Otherwise the player would play with whatever stats the server loaded instead, and those would
   overwrite the 64-bit values in redis. A stats load with no login expected is another plugin
-  reading an offline player's stats, or a fake player: it is served from redis clamped rather than
-  wrapped, since nothing will count from it, and is not held for anyone. A read that comes
-  while a login is expected cannot be told apart from the login's own load: it is served wrapped
-  and held, and the login's load then replaces it.
-- **Saving.** A full save fires the stats save between the playerdata and advancements saves.
-  The playerdata save records whether it pushed, and the stats save pushes only if it did. This
-  keeps the lists aligned without the stats save looking up the session again. A stats save with
-  no playerdata save before it for the same UUID means another plugin is changing an offline
-  player's stats. That save is cancelled and throws, so the server log names the responsible
-  plugin (the caller itself sees no error). It is refused because the player may be on another
-  shard, and the entry would not match anything on the other lists. The advancements save ends
+  reading an offline player's stats, or a fake player. Neither is supported: it gets nothing from
+  redis, so the server falls back to its own stats file. A read that comes while a login is
+  expected cannot be told apart from the login's own load: it is served and held, and the login's
+  load then replaces it.
+- **Saving.** A full save fires the stats save between the playerdata and advancements saves,
+  for a player online here: the server saves a player before removing them, even when they quit.
+  The playerdata save marks the session when it pushes, and the stats save pushes only if that
+  mark is there, taking it. A stats save for a player not online here is another plugin changing
+  an offline player's stats, which is not supported: it is cancelled and logged, with a stack
+  trace naming the responsible plugin. The advancements save ends
   the full save; if no stats save happened during it (e.g. `stats.disable-saving` is set in
   spigot.yml), an error is logged and the advancements write pushes the newest saved stats again,
   keeping the stats list aligned. A stats save whose JSON can't be processed does the same rather
@@ -540,7 +539,8 @@ for a new version, run `javap -c` on the paperweight-mapped server jar (under
   PlayerAdvancementDataSaveEvent. `Player#saveData` saves only the playerdata.
 - **Offline stats.** CraftOfflinePlayer's statistic methods, for a player not in the game,
   construct a stats counter (firing the stats load), and its setters save it (firing the stats
-  save) outside any full save.
+  save) outside any full save. For a player in the game they use the player's own stats and
+  save nothing.
 - **Disconnect.** `PlayerList.remove` fires PlayerQuitEvent, saves the player synchronously, and
   removes them. Only after that does PlayerConnectionCloseEvent fire. So when a session ends,
   its final save has already been handed to redis.

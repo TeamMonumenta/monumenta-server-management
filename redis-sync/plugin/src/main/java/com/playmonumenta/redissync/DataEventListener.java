@@ -100,18 +100,9 @@ public class DataEventListener implements Listener {
 	 * carries only a UUID, so they cannot go to the session directly.
 	 */
 	private final Map<UUID, LoadedStats> mLoadedStats = new ConcurrentHashMap<>();
-	/*
-	 * The playerdata save of the full save in progress. The stats save comes next and carries only a
-	 * UUID, so it uses this to decide whether to push: only if the playerdata save did. Main thread only.
-	 */
-	private @Nullable StatsSave mStatsSave = null;
 
 	/* Stats a login loaded, or null stats if loading them failed */
 	private record LoadedStats(@Nullable PlayerStats mStats) {
-	}
-
-	/* A playerdata save: the session it pushed to, or null if it was skipped */
-	private record StatsSave(UUID mPlayerId, @Nullable PlayerSession mSession) {
 	}
 
 	protected DataEventListener(Plugin plugin, VersionAdapter adapter, PlayerSessions sessions) {
@@ -227,15 +218,6 @@ public class DataEventListener implements Listener {
 		/* Always cancel saving the player file to disk with this plugin present */
 		event.setCancelled(true);
 
-		/* End of a full save: the stats save should have already consumed this */
-		StatsSave missedStats = mStatsSave;
-		mStatsSave = null;
-		boolean statsMissed = missedStats != null && missedStats.mSession() != null && missedStats.mPlayerId().equals(event.getPlayer().getUniqueId());
-		if (statsMissed) {
-			MMLog.severe("No stats save came in the full save of player=" + event.getPlayer().getName()
-				+ ", so their newest saved stats are pushed again to keep the history lined up. Is stats.disable-saving set in spigot.yml?");
-		}
-
 		if (BukkitConfigAPI.getSavingDisabled()) {
 			return;
 		}
@@ -245,6 +227,13 @@ public class DataEventListener implements Listener {
 		PlayerSession session = mSessions.sessionForSave(player, "advancements");
 		if (session == null) {
 			return;
+		}
+
+		/* End of a full save: its stats save should have come by now */
+		boolean statsMissed = session.takeAwaitingStatsSave();
+		if (statsMissed) {
+			MMLog.severe("No stats save came in the full save of player=" + playerName
+				+ ", so their newest saved stats are pushed again to keep the history lined up. Is stats.disable-saving set in spigot.yml?");
 		}
 
 		MMLog.trace("Saving advancements data for player=" + playerName);
@@ -287,8 +276,9 @@ public class DataEventListener implements Listener {
 	}
 
 	/*
-	 * Fires while the server constructs a player, just before the advancement load, and also when
-	 * another plugin reads or changes the stats of a player who is not online here.
+	 * Fires while the server constructs a player, just before the advancement load. Also when
+	 * another plugin reads the stats of a player who is not online here (OfflinePlayer#getStatistic),
+	 * or constructs a fake player; those are not supported, and get nothing from redis.
 	 */
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
 	public void serverStatsDataLoadEvent(ServerStatsDataLoadEvent event) {
@@ -296,11 +286,12 @@ public class DataEventListener implements Listener {
 			return;
 		}
 
-		/* No Player exists yet during login, or at all for another plugin's offline read */
+		/* No Player exists yet during login, so the event carries only a UUID */
 		UUID playerId = event.getPlayerId();
+		if (!mSessions.isLoginExpected(playerId)) {
+			return;
+		}
 		String playerName = Objects.requireNonNullElse(MonumentaRedisSyncAPI.cachedUuidToName(playerId), playerId.toString());
-		/* Only a login's stats are ever saved back; anything else is a read */
-		boolean login = mSessions.isLoginExpected(playerId);
 		mLoadedStats.remove(playerId);
 
 		long startTime = System.currentTimeMillis();
@@ -318,10 +309,8 @@ public class DataEventListener implements Listener {
 			statsData = statsBytes == null ? null : new String(statsBytes, StandardCharsets.UTF_8);
 		} catch (CancellationException | InterruptedException | ExecutionException | TimeoutException ex) {
 			MMLog.severe("!!! Failed to load player stats data for player=" + playerName + " !!!", ex);
-			if (login) {
-				/* The session fails as it starts, so the server's fallback stats are never saved */
-				mLoadedStats.put(playerId, new LoadedStats(null));
-			}
+			/* The session fails as it starts, so the server's fallback stats are never saved */
+			mLoadedStats.put(playerId, new LoadedStats(null));
 			return;
 		}
 		MMLog.debug(() -> "Stats data loaded for player=" + playerName);
@@ -329,63 +318,51 @@ public class DataEventListener implements Listener {
 
 		@Nullable PlayerStats stats = new PlayerStats();
 		if (statsData == null) {
-			if (login) {
-				MMLog.warning("No stats data in redis for player '" + playerName + "', so the server loads its own stats file if it has one. "
-					+ "Expected for new players, and once per player when stats are first kept in redis");
-			}
+			MMLog.warning("No stats data in redis for player '" + playerName + "', so the server loads its own stats file if it has one. "
+				+ "Expected for new players, and once per player when stats are first kept in redis");
 		} else {
 			try {
 				JsonObject root = JsonParser.parseString(statsData).getAsJsonObject();
-				if (login) {
-					stats = PlayerStats.load(root);
-				} else {
-					PlayerStats.clampForReading(root);
-				}
+				stats = PlayerStats.load(root);
 				event.setJsonData(root.toString());
 			} catch (RuntimeException ex) {
-				/*
-				 * The 64-bit values are nowhere else, so a login fails rather than start from none and
-				 * save that over them. A read is handed them as they are, which the server cannot read either.
-				 */
+				/* The 64-bit values are nowhere else, so the login fails rather than start from none and save that over them */
 				MMLog.severe("!!! Failed to parse stats data for player '" + playerName + "' !!!", ex);
 				event.setJsonData(statsData);
 				stats = null;
 			}
 		}
-		if (login) {
-			mLoadedStats.put(playerId, new LoadedStats(stats));
-		}
+		mLoadedStats.put(playerId, new LoadedStats(stats));
 
 		MMLog.trace(() -> "Processing ServerStatsDataLoadEvent took " + (System.currentTimeMillis() - startTime) + " milliseconds on main thread");
 	}
 
 	/*
-	 * Fires in a full save, between the playerdata and advancements saves, and also when another
-	 * plugin changes the stats of a player who is not online here.
+	 * Fires in a full save, between the playerdata and advancements saves, for a player online here.
+	 * Also when another plugin changes the stats of a player who is not online here
+	 * (OfflinePlayer#incrementStatistic and similar), which is not supported.
 	 */
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
 	public void serverStatsDataSaveEvent(ServerStatsDataSaveEvent event) {
 		/* Always cancel saving the player file to disk with this plugin present */
 		event.setCancelled(true);
 
-		UUID playerId = event.getPlayerId();
-		StatsSave save = mStatsSave;
-		mStatsSave = null;
-		if (save == null || !save.mPlayerId().equals(playerId)) {
-			/*
-			 * OfflinePlayer#incrementStatistic and similar. Not saved: this shard does not own the
-			 * player's data while they are away, and the entry would not match anything on the other
-			 * history lists. The server catches and logs this exception, and the stack trace names
-			 * the plugin that made the change; the caller sees no error.
-			 */
-			if (BukkitConfigAPI.getSavingDisabled()) {
-				return;
-			}
-			throw new IllegalStateException("Stats of a player who is not online are not saved; discarded a change to the stats of uuid=" + playerId);
+		if (BukkitConfigAPI.getSavingDisabled()) {
+			return;
 		}
-		PlayerSession session = save.mSession();
-		if (session == null) {
-			/* The playerdata save was skipped and already logged why */
+
+		/* The server saves a player before removing them, even when they quit, so a full save's player is always online here */
+		UUID playerId = event.getPlayerId();
+		Player player = Bukkit.getPlayer(playerId);
+		if (player == null) {
+			/* The exception is only for its stack trace, which names the plugin that made the change */
+			MMLog.severe("Discarded a change to the stats of uuid=" + playerId + ", who is not online here: offline stats changes are not supported",
+				new IllegalStateException("Offline stats change"));
+			return;
+		}
+		PlayerSession session = mSessions.current(player);
+		if (session == null || !session.takeAwaitingStatsSave()) {
+			/* No playerdata save pushed before it: that save was skipped and logged why, or this is not part of a full save */
 			return;
 		}
 
@@ -667,8 +644,6 @@ public class DataEventListener implements Listener {
 		event.setCancelled(true);
 
 		Player player = event.getPlayer();
-		/* The stats save is skipped too, unless this save pushes */
-		mStatsSave = new StatsSave(player.getUniqueId(), null);
 
 		if (BukkitConfigAPI.getSavingDisabled()) {
 			return;
@@ -756,8 +731,6 @@ public class DataEventListener implements Listener {
 				.push(contentPath, contentData)
 				.push(pluginDataPath, pluginDataStr)
 				.push(scorePath, scoreboardData), "Failed to save player data for player=" + playerName);
-			/* Set after the PlayerSaveEvent above, in case another plugin triggered a nested full save from it */
-			mStatsSave = new StatsSave(player.getUniqueId(), session);
 		} catch (IOException ex) {
 			MMLog.severe("Failed to save player data for player=" + playerName, ex);
 		}

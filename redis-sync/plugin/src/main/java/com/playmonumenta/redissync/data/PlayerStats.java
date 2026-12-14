@@ -46,15 +46,6 @@ public final class PlayerStats {
 	}
 
 	/**
-	 * Rewrites saved stats JSON in place to values the server can hold, for a load that is never
-	 * saved back, such as another plugin reading an offline player's stats. Each is clamped rather
-	 * than wrapped, so a reader sees the nearest value to the real one.
-	 */
-	public static void clampForReading(JsonObject root) {
-		forEachStat(root, (namespace, stat, entry) -> entry.setValue(new JsonPrimitive(clamp(entry.getValue().getAsLong()))));
-	}
-
-	/**
 	 * Rewrites the server's stats JSON in place to the 64-bit values to save, and takes the server's
 	 * values as the baseline for the next save. Stats the server no longer reports are kept.
 	 */

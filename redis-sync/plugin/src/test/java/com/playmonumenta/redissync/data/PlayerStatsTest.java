@@ -106,14 +106,6 @@ public class PlayerStatsTest {
 	}
 
 	@Test
-	void clampForReadingClampsRatherThanWraps() {
-		JsonObject root = stats("{\"minecraft:custom\":{\"minecraft:jump\":5000000000,\"minecraft:walk\":12}}");
-		PlayerStats.clampForReading(root);
-		assertEquals(Integer.MAX_VALUE, value(root, CUSTOM, "minecraft:jump"));
-		assertEquals(12, value(root, CUSTOM, "minecraft:walk"));
-	}
-
-	@Test
 	void entriesThatAreNotNumbersAreLeftAlone() {
 		JsonObject root = stats("{\"minecraft:custom\":{\"minecraft:jump\":\"lots\",\"minecraft:walk\":5000000000},\"odd\":3}");
 		PlayerStats stats = PlayerStats.load(root);

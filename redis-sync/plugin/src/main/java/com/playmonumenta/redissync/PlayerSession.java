@@ -95,6 +95,8 @@ final class PlayerSession {
 	 * also saves advancements on their own, before a datapack reload. Main thread only.
 	 */
 	private boolean mAwaitingAdvancementsSave = false;
+	/* A playerdata save pushed, and the stats save of the same full save has not come yet */
+	private boolean mAwaitingStatsSave = false;
 	private boolean mUnpairedAdvancementsAtHead = false;
 
 	private JsonObject mPluginData = new JsonObject();
@@ -263,6 +265,17 @@ final class PlayerSession {
 	/** A playerdata save is being made. It pushes onto every history list except stats and advancements, whose saves follow it */
 	void beginPlayerdataSave() {
 		mAwaitingAdvancementsSave = true;
+		mAwaitingStatsSave = true;
+	}
+
+	/**
+	 * A stats save is being made, or the full save is ending. Returns whether a playerdata save
+	 * pushed since the last call, so the stats list needs an entry to match it.
+	 */
+	boolean takeAwaitingStatsSave() {
+		boolean awaiting = mAwaitingStatsSave;
+		mAwaitingStatsSave = false;
+		return awaiting;
 	}
 
 	/**
