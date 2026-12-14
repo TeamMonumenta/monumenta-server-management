@@ -40,6 +40,7 @@ import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import net.kyori.adventure.text.Component;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
@@ -59,7 +60,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 public class StructuresAPI {
-	public static final String FORMAT = "sponge";
+	public static final String FORMAT = "fast.2";
 
 	/**
 	 * Convenience function to combine both loadStructure() and pasteStructure() into one operation.
@@ -102,7 +103,22 @@ public class StructuresAPI {
 	 * clipboard will be non-null on success, otherwise ex will be a non-null exception if something went wrong
 	 */
 	public static CompletableFuture<BlockArrayClipboard> loadStructure(@NotNull String path) {
-		CompletableFuture<BlockArrayClipboard> future = new CompletableFuture<>();
+		return loadStructure(path, clipboard -> clipboard);
+	}
+
+	/**
+	 * Loads a structure from the disk and processes it on the async thread that loaded it.
+	 * <p>
+	 * Must be called from main thread, will return immediately and do its work on an async thread
+	 *
+	 * @param path Relative path under the structures/ folder of the structure to load, not including the extension
+	 * @param asyncProcess Called on the async thread with the loaded clipboard. Must not touch the world or other main thread state
+	 *
+	 * @return Returns a future which will be completed on the main thread with the result of asyncProcess, or with an exception
+	 * if loading or asyncProcess failed
+	 */
+	public static <T> CompletableFuture<T> loadStructure(@NotNull String path, @NotNull Function<BlockArrayClipboard, T> asyncProcess) {
+		CompletableFuture<T> future = new CompletableFuture<>();
 
 		MMLog.debug("loadStructure: Started loading structure '" + path + "'");
 		Bukkit.getScheduler().runTaskAsynchronously(StructuresPlugin.getInstance(), () -> {
@@ -127,10 +143,11 @@ public class StructuresAPI {
 					return;
 				}
 				MMLog.debug("loadStructure: Async loaded structure '" + path + "'");
+				T result = asyncProcess.apply(clipboard);
 
 				Bukkit.getScheduler().runTask(StructuresPlugin.getInstance(), () -> {
 					MMLog.debug("loadStructure: Completing future on main thread for '" + path + "'");
-					future.complete(clipboard);
+					future.complete(result);
 					MMLog.debug("loadStructure: Loading complete for '" + path + "'");
 				});
 			} catch (Exception ex) {
@@ -349,8 +366,8 @@ public class StructuresAPI {
 			final BlockVector3 size = sourceRegion.getMaximumPoint().subtract(sourceRegion.getMinimumPoint());
 			final org.bukkit.World world = pasteLoc.getWorld();
 			final BlockVector3 to = BlockVector3.at(pasteLoc.getBlockX(), pasteLoc.getBlockY(), pasteLoc.getBlockZ());
-			final Vector pos1 = new Vector(to.getX(), to.getY(), (double)to.getZ());
-			final Vector pos2 = pos1.clone().add(new Vector(size.getX() + 1, size.getY() + 1, size.getZ() + 1));
+			final Vector pos1 = new Vector(to.x(), to.y(), (double)to.z());
+			final Vector pos2 = pos1.clone().add(new Vector(size.x() + 1, size.y() + 1, size.z() + 1));
 			final BoundingBox box = new BoundingBox(pos1.getX(), pos1.getY(), pos1.getZ(), pos2.getX(), pos2.getY(), pos2.getZ());
 
 			/*
@@ -359,11 +376,11 @@ public class StructuresAPI {
 			 */
 			final Region shiftedRegion = clipboard.getRegion().clone();
 			final BlockVector3 clipboardAddOffset = shiftedRegion.getMinimumPoint();
-			final Vector clipboardAddOffsetVec = new Vector(clipboardAddOffset.getX(), clipboardAddOffset.getY(), clipboardAddOffset.getZ());
+			final Vector clipboardAddOffsetVec = new Vector(clipboardAddOffset.x(), clipboardAddOffset.y(), clipboardAddOffset.z());
 			shiftedRegion.shift(clipboardAddOffset.multiply(-1, -1, -1));
 			shiftedRegion.shift(to);
 
-			/* Set of positions (relative to the clipboard / origin) that should not be overwritten when pasting */
+			/* Set of clipboard positions that should not be overwritten when pasting */
 			final LongSet noLoadPositions = new LongOpenHashSet();
 
 			// filter for preprocessing chunks
@@ -383,10 +400,7 @@ public class StructuresAPI {
 						continue;
 					}
 
-					final int relX = state.getX() - to.getX();
-					final int relY = state.getY() - to.getY();
-					final int relZ = state.getZ() - to.getZ();
-					noLoadPositions.add(compressToLong(relX, relY, relZ));
+					noLoadPositions.add(compressToLong(relPos.x(), relPos.y(), relPos.z()));
 				}
 
 				if (includeEntities) {
@@ -435,7 +449,7 @@ public class StructuresAPI {
 
 								if (newBlockType == null || !newBlockType.equals(BlockTypes.STRUCTURE_VOID)) {
 									// This position is not in structure void in the clipboard
-									if (!noLoadPositions.contains(compressToLong(position.getBlockX(), position.getBlockY(), position.getBlockZ()))) {
+									if (!noLoadPositions.contains(compressToLong(position.x(), position.y(), position.z()))) {
 										// This position is not in the list of blocks that should not be overwritten
 										return true;
 									}
@@ -525,7 +539,7 @@ public class StructuresAPI {
 
 		/* Load all the chunks in the region and run the chunk consumer */
 		for (final BlockVector2 chunkCoords : chunks) {
-			world.getChunkAtAsync(chunkCoords.getX(), chunkCoords.getZ(), chunkConsumer);
+			world.getChunkAtAsync(chunkCoords.x(), chunkCoords.z(), chunkConsumer);
 		}
 
 		new BukkitRunnable() {
@@ -580,7 +594,7 @@ public class StructuresAPI {
 					CHUNK_TICKET_REFERENCE_COUNT.put(key, references - 1);
 				}
 			};
-			world.getChunkAtAsync(chunkCoords.getX(), chunkCoords.getZ(), consumer);
+			world.getChunkAtAsync(chunkCoords.x(), chunkCoords.z(), consumer);
 		}
 	}
 

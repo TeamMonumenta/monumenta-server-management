@@ -20,14 +20,6 @@ class SkipFixture(Exception):
     """Raised by a validator when its fixture is absent/empty and should be skipped, not failed."""
 
 
-# Set by --python-reference. The Python reference copier (copy_world.py) writes only
-# level.dat plus the region/entities chunk data; it has no top-level copy whitelist and
-# so never copies monumenta/. That is a real capability gap, not an incidental difference,
-# so it is gated behind a flag instead of being tolerated unconditionally: the Java stage
-# still asserts the whitelist in full.
-PYTHON_REFERENCE = False
-
-
 def _open_region(path: str) -> nbt.RegionFile:
     return nbt.RegionFile(path, read_only=True)
 
@@ -229,16 +221,13 @@ def validate_02_baseline(in_path: str, out_path: str) -> None:
         assert not os.path.exists(os.path.join(out_path, name)), \
             f"W2: non-whitelisted entry '{name}' must not appear in output"
 
-    # monumenta/ is on the Java copier's whitelist and must be copied verbatim. The Python
-    # reference copier has no whitelist and omits it entirely (see PYTHON_REFERENCE above).
+    # monumenta/ must be copied verbatim
     rel = ("monumenta", "marker.txt")
     f_in = os.path.join(in_path, *rel)
     f_out = os.path.join(out_path, *rel)
-    if not PYTHON_REFERENCE:
-        assert os.path.exists(f_out), "W2: monumenta/ must be copied to output"
-    if os.path.exists(f_out):
-        with open(f_in, "rb") as fi, open(f_out, "rb") as fo:
-            assert fi.read() == fo.read(), f"W2: {os.path.join(*rel)} not byte-identical"
+    assert os.path.exists(f_out), "W2: monumenta/ must be copied to output"
+    with open(f_in, "rb") as fi, open(f_out, "rb") as fo:
+        assert fi.read() == fo.read(), f"W2: {os.path.join(*rel)} not byte-identical"
 
     assert _load_level_dat_name(out_path) == "02_baseline", \
         "W2: output LevelName must be '02_baseline'"
@@ -608,11 +597,9 @@ def _check_fixture_coverage(inputs_dir: str) -> list[str]:
 
 
 def main() -> None:
-    global PYTHON_REFERENCE  # pylint: disable=global-statement
-    args = [a for a in sys.argv[1:] if a != "--python-reference"]
-    PYTHON_REFERENCE = "--python-reference" in sys.argv[1:]
+    args = sys.argv[1:]
     if len(args) < 2:
-        print(f"Usage: {sys.argv[0]} [--python-reference] <inputs_dir> <outputs_dir>")
+        print(f"Usage: {sys.argv[0]} <inputs_dir> <outputs_dir>")
         sys.exit(1)
     inputs_dir, outputs_dir = args[0], args[1]
     passed = failed = skipped = 0

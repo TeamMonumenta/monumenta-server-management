@@ -257,10 +257,9 @@ public class MonumentaWorldManagementAPI {
 			}
 		}
 
-		// FIXME: replace with configuration phase aware code
-		for (final var loadingPlayerWorldName : listener.mHackJoinWorldFix.values()) {
-			if (worldName.equals(loadingPlayerWorldName)) {
-				future.completeExceptionally(new Exception("Can't unload world '" + worldName + "' because there are still players in it (HackJoinWorldFix check)"));
+		for (final var joiningPlayerWorldName : listener.mJoiningPlayerWorlds.values()) {
+			if (worldName.equals(joiningPlayerWorldName)) {
+				future.completeExceptionally(new Exception("Can't unload world '" + worldName + "' because a player is joining it"));
 				return future;
 			}
 		}

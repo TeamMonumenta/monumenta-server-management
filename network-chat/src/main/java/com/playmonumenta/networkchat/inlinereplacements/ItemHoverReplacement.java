@@ -186,7 +186,14 @@ public class ItemHoverReplacement extends InlineReplacement {
 					meta.addItemFlags(ItemFlag.values());
 					displayedItem.setItemMeta(meta);
 				}
-				return item.displayName().hoverEvent(displayedItem);
+
+				Component displayedText = item.displayName();
+				displayedText = displayedText.compact().replaceText(builder -> {
+					// Trim trailing and leading spaces (for centered names)
+					builder.match(" {2,}");
+					builder.replacement((matchResult, b) -> Component.empty());
+				});
+				return displayedText.hoverEvent(displayedItem);
 		    }
 		}
 		return Component.text(isMainHand ? "<mainhand>" : "<offhand>");

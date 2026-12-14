@@ -134,10 +134,40 @@ public final class RemotePlayerManagerVelocity extends RemotePlayerManagerAbstra
 	// Run this on local players whenever their information is out of date
 	void refreshLocalPlayer(Player player, boolean forceBroadcast) {
 		// MMLog.fine(() -> "Refreshing local player " + player.getName());
+		// Do not run on players not logged into proxy (refreshes of all players reach this without checking)
+		if (!mClientProxyConnectedPlayers.contains(player.getUniqueId())) {
+			return;
+		}
+
 		RemotePlayerProxy localPlayer = fromLocal(player, true);
 
 		// update local player with data
 		if (updateLocalPlayer(localPlayer, false, forceBroadcast)) {
+			localPlayer.broadcast();
+		}
+
+		/*
+		 * Refreshes run on other threads than the disconnect, and gathering plugin data takes a while. If the player disconnected
+		 * in the meantime, the disconnect may already have marked them offline, and the update above would then leave them online,
+		 * here and on every other server. Mark them offline again, so that is the last thing sent.
+		 */
+		if (!mClientProxyConnectedPlayers.contains(player.getUniqueId())) {
+			MMLog.info(() -> "Player " + player.getUsername() + " disconnected while being refreshed, marking them offline again");
+			unregisterLocalPlayer(player);
+		}
+	}
+
+	// Mark a player who disconnected from this proxy as offline, here and on every other server
+	private void unregisterLocalPlayer(Player player) {
+		String playerProxy = getPlayerProxy(player.getUniqueId());
+		if (playerProxy != null && !playerProxy.equals(getServerId())) {
+			MMLog.warning(() -> "Refusing to unregister player " + player.getUsername() + ": they are on another proxy");
+			refreshRemotePlayer(player.getUniqueId());
+			return;
+		}
+
+		RemotePlayerProxy localPlayer = fromLocal(player, false);
+		if (updateLocalPlayer(localPlayer, false, true)) {
 			localPlayer.broadcast();
 		}
 	}
@@ -245,16 +275,7 @@ public final class RemotePlayerManagerVelocity extends RemotePlayerManagerAbstra
 		if (mClientProxyConnectedPlayers.remove(player.getUniqueId())) {
 			// The DisconnectEvent can fire BEFORE PostLoginEvent
 			if (isPlayerOnline(player.getUniqueId())) {
-				String playerProxy = getPlayerProxy(player.getUniqueId());
-				if (playerProxy != null && !playerProxy.equals(getServerId())) {
-					MMLog.warning(() -> "Refusing to unregister player " + player.getUsername() + ": they are on another proxy");
-					refreshRemotePlayer(player.getUniqueId());
-				} else {
-					RemotePlayerProxy localPlayer = fromLocal(player, false);
-					if (updateLocalPlayer(localPlayer, false, true)) {
-						localPlayer.broadcast();
-					}
-				}
+				unregisterLocalPlayer(player);
 			}
 		}
 		return null;

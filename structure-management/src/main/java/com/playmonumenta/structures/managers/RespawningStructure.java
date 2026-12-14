@@ -193,12 +193,8 @@ public class RespawningStructure implements Comparable<RespawningStructure> {
 				postRespawnCommand,
 				nextRespawnPath, spawnerBreakTrigger);
 
-			// Load the first schematic to get its size
-			return StructuresAPI.loadStructure(structure.mGenericVariants.get(0)).thenApply((clipboard) -> {
-				if (specialPaths != null) {
-					structure.mSpecialVariants.addAll(specialPaths);
-				}
-
+			// Load the first schematic to get its size and structure void blocks, scanning it on the async thread that loaded it
+			return StructuresAPI.loadStructure(structure.mGenericVariants.get(0), (clipboard) -> {
 				// TODO: Add a check that these are all the same size
 
 				// Determine structure size
@@ -206,21 +202,26 @@ public class RespawningStructure implements Comparable<RespawningStructure> {
 				BlockVector3 structureSize = clipboardRegion.getMaximumPoint().subtract(clipboardRegion.getMinimumPoint());
 
 				// Create a bounding box for the structure itself, plus a slightly larger box to notify nearby players
-				structure.mInnerBounds = new StructureBounds(structure.mLoadPos, structure.mLoadPos.clone().add(new Vector(structureSize.getX(), structureSize.getY(), structureSize.getZ())));
+				structure.mInnerBounds = new StructureBounds(structure.mLoadPos, structure.mLoadPos.clone().add(new Vector(structureSize.x(), structureSize.y(), structureSize.z())));
 				Vector extraRadiusVec = new Vector(structure.mExtraRadius, structure.mExtraRadius, structure.mExtraRadius);
 				structure.mOuterBounds = new StructureBounds(structure.mInnerBounds.mLowerCorner.clone().subtract(extraRadiusVec),
 					structure.mInnerBounds.mUpperCorner.clone().add(extraRadiusVec));
 
 				// save locations of structure void blocks
-				int size1 = 1 + (Math.max(clipboard.getDimensions().getBlockX(), Math.max(clipboard.getDimensions().getBlockY(), clipboard.getDimensions().getBlockZ())) >> 4);
+				int size1 = 1 + (Math.max(clipboard.getDimensions().x(), Math.max(clipboard.getDimensions().y(), clipboard.getDimensions().z())) >> 4);
 				MemBlockSet structureVoidBlocks = new MemBlockSet(size1, 0, 0, 0, 32);
 				BlockType structureVoid = BlockType.REGISTRY.get("minecraft:structure_void");
 				if (structureVoid != null) {
 					BlockVector3 minimumPoint = clipboard.getMinimumPoint();
-					for (BlockVector3 pos : clipboard) {
-						// cannot use pos directly, as its x/y/z values are not properly set, only the blockX/Y/Z values
-						if (structureVoid.equals(clipboard.getBlock(pos.getBlockX() + minimumPoint.getBlockX(), pos.getBlockY() + minimumPoint.getBlockY(), pos.getBlockZ() + minimumPoint.getBlockZ()).getBlockType())) {
-							structureVoidBlocks.add(pos.getBlockX(), pos.getBlockY(), pos.getBlockZ());
+					BlockVector3 dimensions = clipboard.getDimensions();
+					// Positions in the set are relative to the clipboard's minimum point
+					for (int y = 0; y < dimensions.y(); y++) {
+						for (int z = 0; z < dimensions.z(); z++) {
+							for (int x = 0; x < dimensions.x(); x++) {
+								if (structureVoid.equals(clipboard.getBlock(x + minimumPoint.x(), y + minimumPoint.y(), z + minimumPoint.z()).getBlockType())) {
+									structureVoidBlocks.add(x, y, z);
+								}
+							}
 						}
 					}
 				} else {
@@ -228,11 +229,17 @@ public class RespawningStructure implements Comparable<RespawningStructure> {
 				}
 				structure.mStructureVoidBlocks = structureVoidBlocks;
 
-				structure.registerZone();
-
 				clipboard.close();
 
 				return structure;
+			}).thenApply((loadedStructure) -> {
+				if (specialPaths != null) {
+					loadedStructure.mSpecialVariants.addAll(specialPaths);
+				}
+
+				loadedStructure.registerZone();
+
+				return loadedStructure;
 			});
 		} catch (Exception ex) {
 			future.completeExceptionally(ex);

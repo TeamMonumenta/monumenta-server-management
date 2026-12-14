@@ -43,11 +43,11 @@ public class Zone extends ZoneBase {
 	}
 
 	public boolean matchesWorld(World world) {
-		return ZoneManager.getInstance().getWorldRegexMatcher().matches(world, mWorldRegex);
+		return ZoneManager.worldRegexMatcher().matches(world, mWorldRegex);
 	}
 
 	public boolean matchesWorld(String worldName) {
-		return ZoneManager.getInstance().getWorldRegexMatcher().matches(worldName, mWorldRegex);
+		return ZoneManager.worldRegexMatcher().matches(worldName, mWorldRegex);
 	}
 
 	public boolean within(Location location) {
