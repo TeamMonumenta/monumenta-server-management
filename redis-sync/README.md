@@ -27,7 +27,8 @@ little rough around the edges, missing some nice-to-have features.
 
 Here's a list of currently supported things:
 
-- Save playerdata, advancements, stats and scoreboard data to/from Redis
+- Save playerdata, advancements, stats (as 64-bit values) and scoreboard data
+  to/from Redis
 - Function & command block accessible /transferserver command to move players
   between servers on the same bungeecord network
 - /playerhistory to inspect a player's save history
@@ -209,16 +210,26 @@ section is what other plugins can rely on.
 - **Offline edits** (`getOfflinePlayerData`, then `saveOfflinePlayerData`) are refused, returning
   false, if the player is online anywhere (holds a lease), is logging in here, or has saved since
   the data was read. A login here waits for an offline edit in flight.
-- **Stats** are saved exactly as the server provides them. A player with no stats in redis loads
-  the server's own stats file if one exists, and their first save copies it into redis. Those
-  files are per shard, so only the stats from the first shard the player joins are kept, unless
-  they are merged into redis beforehand.
+- **Stats** are stored in redis as 64-bit values, though the server only holds ints. A login gives
+  the server each stat wrapped below 2^30 (time_since stats are clamped instead), and each save
+  adds what the server counted since. So the server, and `Player#getStatistic`, see wrapped values;
+  the real ones are in redis. A player with no stats in redis loads the server's own stats file if
+  one exists, and their first save copies it into redis. Those files are per shard, so only the
+  stats from the first shard the player joins are kept, unless they are merged into redis
+  beforehand. Changes are counted as deltas: `Player#setStatistic` to a lower value, on a stat at
+  or past 2^30, subtracts rather than sets.
 - **Stats of players not online here** (`OfflinePlayer#getStatistic` and similar) are read from
-  redis. Changes to them (`OfflinePlayer#incrementStatistic` and similar) are never saved.
-  Instead an exception is thrown, which the server catches and logs with a stack trace naming the
-  responsible plugin; the caller itself sees no error.
+  redis, clamped to what an int can hold (wrapped, as for a login, while their login here is
+  expected; the server's own file if redis has none). Changes to them (`OfflinePlayer#incrementStatistic` and
+  similar) are never saved. Instead an exception is thrown, which the server catches and logs with
+  a stack trace naming the responsible plugin; the caller itself sees no error.
 - **Restoring data from before stats were saved** (a stash, rollback or offline edit with no
-  stats) keeps the player's current stats.
+  stats) keeps the player's current stats. So does a full save with no stats save in it
+  (`stats.disable-saving` in spigot.yml), or one whose stats can't be processed, which is logged:
+  the newest saved stats are pushed again, so the stats history stays lined up with the others.
+- **Other tools that write player data** must keep the stats list lined up too: anything that
+  pushes onto the history lists pushes stats as well (monumenta-automation's Rust player tools do,
+  from the version that reads and writes stats).
 - **Shutdown** writes pending handoffs, then waits for every save and other player data write in
   flight before closing redis, and releases the leases whose saves committed.
 
@@ -241,6 +252,10 @@ section is what other plugins can rely on.
   not.
 - **Changes made in the join tick** are not saved by a transfer or handoff in that same tick,
   because saves open on the next tick.
+- **Stats renamed by a Minecraft upgrade lose their 64-bit values.** The server upgrades the stats
+  it is handed (an item or block id renamed), but the 64-bit values are kept by the old names, so a
+  renamed stat starts again from its wrapped value, and the old name is kept and handed back at
+  every login. Upgrade stats in redis with the version change, as for any other player data.
 - **Failed saves are not retried.** A reconnect after one loads the save before it. A script that
   failed part way may have partly applied, so it cannot safely be retried.
 - **A crash, or the shutdown wait running out,** loses whatever had not committed. Each save is
@@ -257,6 +272,8 @@ section is what other plugins can rely on.
   plugin never writes or removes those files. After moving existing players into redis, delete the
   world's `playerdata`, `advancements` and `stats` folders. Otherwise deleting a player's data from
   redis brings back whatever was in those files.
+- **A stat counted past 2^31 - 2^30 in one session** stops at Integer.MAX_VALUE, as the server
+  stops counting there, and the rest of that session's count is lost.
 
 ## Testing
 
@@ -311,7 +328,8 @@ constructors and `MonumentaRedisSync.registerPlayerDataListeners`.
 | `DataHandoffTest` | stash get, rollback and loadFromPlayer: read first, replacement pushed after the final save, timeouts |
 | `ShutdownTest` | everything in flight at shutdown commits: final saves, the saves of players still online, other API writes, a pending rollback |
 | `OfflineEditTest` | offline edits never bury newer progress |
-| `StatsTest` | offline stats, fake players, players with no stats in redis, stats saves outside a full save |
+| `StatsTest` | 64-bit stats across loads and saves, offline stats, fake players, players with no stats in redis, stats saves outside a full save |
+| `PlayerStatsTest` | the 64-bit stats arithmetic, without a server |
 | `LifecycleFuzzTest` | random sequences of all of the above, checked against a model of the save history |
 
 `LifecycleFuzzTest` runs 8 fixed seeds by default. Run more with
