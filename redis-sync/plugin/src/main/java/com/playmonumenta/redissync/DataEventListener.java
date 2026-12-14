@@ -675,8 +675,6 @@ public class DataEventListener implements Listener {
 
 			MMLog.trace(() -> "data: " + b64encode(data.getData()));
 			String dataPath = MonumentaRedisSyncAPI.getRedisDataPath(player);
-			/* Counted before the write runs: the advancements save that follows relies on it */
-			session.beginPlayerdataSave();
 
 			/*
 			 * sharddata
@@ -725,6 +723,8 @@ public class DataEventListener implements Listener {
 			if (worldShardData != null) {
 				write.hset(shardDataPath, worldKey, worldShardData);
 			}
+			/* Marked once nothing can stop the push, and before the write runs: the stats and advancements saves that follow rely on it */
+			session.beginPlayerdataSave();
 			fencedSave(session, write
 				.hset(shardDataPath, BukkitConfigAPI.getShardName(), overallShardDataStr)
 				.push(histPath, history)
