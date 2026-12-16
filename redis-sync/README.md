@@ -27,7 +27,8 @@ little rough around the edges, missing some nice-to-have features.
 
 Here's a list of currently supported things:
 
-- Save playerdata, advancements, and scoreboard data to/from Redis
+- Save playerdata, advancements, stats (as 64-bit values) and scoreboard data
+  to/from Redis
 - Function & command block accessible /transferserver command to move players
   between servers on the same bungeecord network
 - /playerhistory to inspect a player's save history
@@ -55,7 +56,6 @@ Here's a list of currently supported things:
 Planned features:
 
 - Automatic config file creation
-- Storage of player stats data
 
 ## Example Dependant Plugin
 
@@ -71,6 +71,11 @@ is a significantly more cumbersome requirement than most plugins. The `1.20.4`
 version loads these patches at runtime with the Mixin bytecode transformation
 framework, which requires using a [fabric mod loader for paper](https://github.com/Floweynt/fabric-paper-modloader)
 as the server software. The mixin implementation is [here](https://github.com/TeamMonumenta/monumenta-mixins).
+
+Stats require a version of monumenta-mixins that provides the stats load and save events
+(`ServerStatsDataLoadEvent`, `ServerStatsDataSaveEvent`); without them this plugin refuses to
+enable. Upgrade monumenta-mixins first: it still works with older versions of this plugin, which
+leave stats in the server's own files.
 
 A fork of paper with these patches (and others) can be found here:
 https://github.com/TeamMonumenta/monumenta-paperfork
@@ -133,8 +138,10 @@ dependencies {
 ## How player data is saved and loaded
 
 Player data lives in redis as per-player history lists, newest first: playerdata (NBT),
-advancements, scores, plugin data, content, and a history line naming who saved it. Each save
-pushes one entry onto every list. Position and world are kept per shard in a hash. How it all
+advancements, scores, stats, plugin data, content, and a history line naming who saved it. Each
+save pushes one entry onto every list. For players who played before stats were stored in redis,
+the stats history is shorter than the others, since it starts at their first save after that. Its
+entries still line up with the newest entries of the other lists. Position and world are kept per shard in a hash. How it all
 works, including the proxy's part, is described in [ARCHITECTURE.md](ARCHITECTURE.md); this
 section is what other plugins can rely on.
 
@@ -203,6 +210,25 @@ section is what other plugins can rely on.
 - **Offline edits** (`getOfflinePlayerData`, then `saveOfflinePlayerData`) are refused, returning
   false, if the player is online anywhere (holds a lease), is logging in here, or has saved since
   the data was read. A login here waits for an offline edit in flight.
+- **Stats** are stored in redis as 64-bit values, though the server only holds ints. A login gives
+  the server each stat wrapped below 2^30 (time_since stats are clamped instead), and each save
+  adds what the server counted since. So the server, and `Player#getStatistic`, see wrapped values;
+  the real ones are in redis. A player with no stats in redis loads the server's own stats file if
+  one exists, and their first save copies it into redis. Those files are per shard, so only the
+  stats from the first shard the player joins are kept, unless they are merged into redis
+  beforehand. Changes are counted as deltas: `Player#setStatistic` to a lower value, on a stat at
+  or past 2^30, subtracts rather than sets.
+- **Stats of players not online here are not supported.** `OfflinePlayer#getStatistic` and
+  similar get nothing from redis (the server reads its own stats file, if any), and changes
+  (`OfflinePlayer#incrementStatistic` and similar) are discarded and logged with a stack trace
+  naming the responsible plugin; the caller itself sees no error.
+- **Restoring data from before stats were saved** (a stash, rollback or offline edit with no
+  stats) keeps the player's current stats. So does a full save with no stats save in it
+  (`stats.disable-saving` in spigot.yml), or one whose stats can't be processed, which is logged:
+  the newest saved stats are pushed again, so the stats history stays lined up with the others.
+- **Other tools that write player data** must keep the stats list lined up too: anything that
+  pushes onto the history lists pushes stats as well (monumenta-automation's Rust player tools do,
+  from the version that reads and writes stats).
 - **Shutdown** writes pending handoffs, then waits for every save and other player data write in
   flight before closing redis, and releases the leases whose saves committed.
 
@@ -225,6 +251,10 @@ section is what other plugins can rely on.
   not.
 - **Changes made in the join tick** are not saved by a transfer or handoff in that same tick,
   because saves open on the next tick.
+- **Stats renamed by a Minecraft upgrade lose their 64-bit values.** The server upgrades the stats
+  it is handed (an item or block id renamed), but the 64-bit values are kept by the old names, so a
+  renamed stat starts again from its wrapped value, and the old name is kept and handed back at
+  every login. Upgrade stats in redis with the version change, as for any other player data.
 - **Failed saves are not retried.** A reconnect after one loads the save before it. A script that
   failed part way may have partly applied, so it cannot safely be retried.
 - **A crash, or the shutdown wait running out,** loses whatever had not committed. Each save is
@@ -234,6 +264,13 @@ section is what other plugins can rely on.
   again before then, the stash is of that later save.
 - **Shutdown without monumenta-mixins.** Vanilla Paper disables plugins before it saves the
   players still online, so that save goes to disk, not redis.
+- **Server player files are never removed.** A player with no data of a given type in redis
+  (playerdata, advancements or stats) loads the server's own file for it, if one exists. This
+  plugin never writes or removes those files. After moving existing players into redis, delete the
+  world's `playerdata`, `advancements` and `stats` folders. Otherwise deleting a player's data from
+  redis brings back whatever was in those files.
+- **A stat counted past 2^31 - 2^30 in one session** stops at Integer.MAX_VALUE, as the server
+  stops counting there, and the rest of that session's count is lost.
 
 ## Testing
 
@@ -269,8 +306,8 @@ real server does and never saves in between. `pauseRedisWrites` issues `CLIENT P
 which reproduces the window between a save being made and it committing.
 
 Tests describe a player's state as one number, their "progress", which the harness stores in
-three places: playerdata, a score and advancements, each saved by a different part of a save.
-Reading it back fails if the three disagree, so every check of what loaded covers all of them.
+four places: playerdata, a score, a stat and advancements, each saved by a different part of a save.
+Reading it back fails if the four disagree, so every check of what loaded covers all of them.
 
 Other pieces: `TestRedisServer` provides the redis, and `adapters/TestVersionAdapter` stands in
 for the NMS version adapter. The tests are in package `com.playmonumenta.redissync` so they can
@@ -288,6 +325,8 @@ constructors and `MonumentaRedisSync.registerPlayerDataListeners`.
 | `DataHandoffTest` | stash get, rollback and loadFromPlayer: read first, replacement pushed after the final save, timeouts |
 | `ShutdownTest` | everything in flight at shutdown commits: final saves, the saves of players still online, other API writes, a pending rollback |
 | `OfflineEditTest` | offline edits never bury newer progress |
+| `StatsTest` | 64-bit stats across loads and saves, offline stats and fake players getting nothing, players with no stats in redis, stats saves outside a full save |
+| `PlayerStatsTest` | the 64-bit stats arithmetic, without a server |
 | `LifecycleFuzzTest` | random sequences of all of the above, checked against a model of the save history |
 
 `LifecycleFuzzTest` runs 8 fixed seeds by default. Run more with

@@ -1,5 +1,6 @@
 package com.playmonumenta.redissync;
 
+import com.destroystokyo.paper.event.player.ServerStatsDataLoadEvent;
 import com.playmonumenta.redissync.adapters.VersionAdapter;
 import com.playmonumenta.redissync.commands.ContentCommand;
 import com.playmonumenta.redissync.commands.PlayerHistory;
@@ -92,6 +93,15 @@ public class MonumentaRedisSync extends JavaPlugin {
 			} catch (Exception ex) {
 				MMLog.severe("Failed to enable MonumentaNetworkRelay integration", ex);
 			}
+		}
+
+		/*
+		 * This jar carries a copy of the stats events to compile against, so they always resolve. Only the
+		 * server's own copy fires: if this jar's is the one found, the mixins don't have them, no stats would
+		 * ever load, and every login would be refused
+		 */
+		if (ServerStatsDataLoadEvent.class.getClassLoader() == MonumentaRedisSync.class.getClassLoader()) {
+			throw new IllegalStateException("MonumentaRedisSync needs a monumenta-mixins with the player stats load and save events");
 		}
 
 		loadConfig();

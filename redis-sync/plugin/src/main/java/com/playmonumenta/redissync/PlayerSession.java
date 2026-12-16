@@ -3,6 +3,7 @@ package com.playmonumenta.redissync;
 import com.google.gson.JsonObject;
 import com.playmonumenta.redissync.adapters.VersionAdapter.ReturnParams;
 import com.playmonumenta.redissync.data.ContentData;
+import com.playmonumenta.redissync.data.PlayerStats;
 import com.playmonumenta.redissync.utils.MMLog;
 import io.lettuce.core.TransactionResult;
 import java.util.HashMap;
@@ -94,11 +95,14 @@ final class PlayerSession {
 	 * also saves advancements on their own, before a datapack reload. Main thread only.
 	 */
 	private boolean mAwaitingAdvancementsSave = false;
+	/* A playerdata save pushed, and the stats save of the same full save has not come yet */
+	private boolean mAwaitingStatsSave = false;
 	private boolean mUnpairedAdvancementsAtHead = false;
 
 	private JsonObject mPluginData = new JsonObject();
 	private Map<String, String> mShardData = new HashMap<>();
 	private ContentData mContentData = new ContentData("");
+	private @Nullable PlayerStats mStats = null;
 
 	private final Set<CompletableFuture<?>> mPendingSaves = ConcurrentHashMap.newKeySet();
 	private final CompletableFuture<Void> mEnded = new CompletableFuture<>();
@@ -247,11 +251,31 @@ final class PlayerSession {
 		mContentData = contentData;
 	}
 
+	/** The player's 64-bit stats, and the values the server was handed in their place; null until the login's stats load is taken */
+	@Nullable PlayerStats getStats() {
+		return mStats;
+	}
+
+	void setStats(PlayerStats stats) {
+		mStats = stats;
+	}
+
 	/* ******************* Saves ******************* */
 
-	/** A playerdata save, which pushes onto every history list but advancements, is being made; its advancements save comes next */
+	/** A playerdata save is being made. It pushes onto every history list except stats and advancements, whose saves follow it */
 	void beginPlayerdataSave() {
 		mAwaitingAdvancementsSave = true;
+		mAwaitingStatsSave = true;
+	}
+
+	/**
+	 * A stats save is being made, or the full save is ending. Returns whether a playerdata save
+	 * pushed since the last call, so the stats list needs an entry to match it.
+	 */
+	boolean takeAwaitingStatsSave() {
+		boolean awaiting = mAwaitingStatsSave;
+		mAwaitingStatsSave = false;
+		return awaiting;
 	}
 
 	/**

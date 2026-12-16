@@ -35,9 +35,10 @@ final class SessionLease {
 
 	/*
 	 * KEYS[1]: the lease, KEYS[2]: the last writer. ARGV[1]: token, ARGV[2]: TTL ms, ARGV[3]: history
-	 * length, ARGV[4]: writer TTL ms. Then ops: L key value (push and trim), S key value (replace list
-	 * head), H key field value (hset). Writes only if the lease is this token's, or free and no other
-	 * session has written since this one (then takes it). Extends the lease and records the writer.
+	 * length, ARGV[4]: writer TTL ms. Then ops: L key value (push and trim), D key (push the head again,
+	 * if any), S key value (replace list head), H key field value (hset). Writes only if the lease is
+	 * this token's, or free and no other session has written since this one (then takes it). Extends
+	 * the lease and records the writer.
 	 */
 	static final String FENCED_WRITE_SCRIPT = """
 		local holder = redis.call('GET', KEYS[1])
@@ -56,6 +57,13 @@ final class SessionLease {
 				redis.call('LPUSH', ARGV[i + 1], ARGV[i + 2])
 				redis.call('LTRIM', ARGV[i + 1], 0, trim)
 				i = i + 3
+			elseif op == 'D' then
+				local head = redis.call('LINDEX', ARGV[i + 1], 0)
+				if head then
+					redis.call('LPUSH', ARGV[i + 1], head)
+					redis.call('LTRIM', ARGV[i + 1], 0, trim)
+				end
+				i = i + 2
 			elseif op == 'S' then
 				redis.call('LSET', ARGV[i + 1], 0, ARGV[i + 2])
 				i = i + 3
@@ -278,6 +286,13 @@ final class SessionLease {
 
 		FencedWrite push(String key, String value) {
 			return push(key, bytes(value));
+		}
+
+		/** Pushes the list's newest entry again, if it has one */
+		FencedWrite pushHeadAgain(String key) {
+			mOps.add(bytes("D"));
+			mOps.add(bytes(key));
+			return this;
 		}
 
 		FencedWrite replaceHead(String key, String value) {

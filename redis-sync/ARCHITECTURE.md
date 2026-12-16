@@ -61,16 +61,16 @@ cannot load until the logout's save is in.
 
 | Key | Holds |
 |---|---|
-| `<domain>:playerdata:<uuid>:data`, `:advancements`, `:scores`, `:plugins`, `:content`, `:history` | History lists, newest first. Every full save pushes one entry onto each, so index *n* of every list is the same save |
+| `<domain>:playerdata:<uuid>:data`, `:advancements`, `:scores`, `:stats`, `:plugins`, `:content`, `:history` | History lists, newest first. Every full save pushes one entry onto each, so index *n* of every list is the same save. For players who played before stats were stored in redis, the stats list is shorter, but its index *n* still refers to the same save as on the other lists |
 | `<domain>:playerdata:<uuid>:sharddata` | Hash: position and world per shard and world, outside the history |
 | `<domain>:session:<uuid>` | The session lease: the token of the session that may save, with a TTL |
 | `<domain>:session:<uuid>:writer` | The token of the last session that saved the player, kept an hour |
 | `<domain>:stash` | Hash of stashed saves, by name |
 | `<domain>:bungee:locations` | Hash: each player's last server, kept by the proxy |
 
-Rollback, stash and loadFromPlayer read every list at one index, so the lists must stay aligned.
-A full save is two Lua scripts on one connection: one writes playerdata, scores, plugin data,
-content, history and shard data together, the other advancements. Both check the lease first
+Rollback, stash get and loadFromPlayer read every list at one index, so the lists must stay aligned.
+A full save is three Lua scripts on one connection: one writes playerdata, scores, plugin data,
+content, history and shard data together, then one stats, then one advancements. Each checks the lease first
 (see Session leases). That connection is FIFO, so a player's saves commit in the order they were
 made.
 
@@ -172,8 +172,10 @@ sequenceDiagram
     S->>S: wait for the previous session here to finish
     S->>R: take the lease (waits for the previous holder anywhere)
     S->>S: expect this login, wait for any offline edit in flight
+    P->>D: ServerStatsDataLoadEvent (UUID only)
+    D->>R: read stats, handed to the server (a failure is remembered by UUID)
     P->>D: PlayerAdvancementDataLoadEvent
-    D->>S: sessionForLoad: new session, LOADING, takes the lease token
+    D->>S: sessionForLoad: new session, LOADING (failed, if its stats failed to load), takes the lease token
     D->>R: read advancements
     P->>S: PlayerLoginEvent: refuse if its session is not live
     Note over P: configuration phase
@@ -182,7 +184,7 @@ sequenceDiagram
     P->>S: PlayerJoinEvent
     S-->>S: next tick: PLAYING
     loop autosaves, API saves
-        P->>D: PlayerDataSaveEvent, then PlayerAdvancementDataSaveEvent
+        P->>D: PlayerDataSaveEvent, ServerStatsDataSaveEvent, then PlayerAdvancementDataSaveEvent
         D->>R: fenced write (tracked on the session)
     end
     P->>D: PlayerQuitEvent, then the final save
@@ -232,6 +234,60 @@ their own, before a datapack reload. Pushing that would leave an advancements en
 matching entry on the other lists, and every index into the history after it would pair the
 wrong saves. So the session remembers that the newest advancements entry is unpaired. Further
 lone advancements saves replace it, and so does the next full save's, which pairs it again.
+
+### Stats
+
+The server holds stats as ints, which stop counting at Integer.MAX_VALUE, but they are stored in
+redis as 64-bit values. `PlayerStats` keeps each stat's 64-bit value and the value the server was
+given in its place (its baseline). A login gives the server each stat wrapped into [0, 2^30), so it
+has at least 2^30 to count up from. A save adds the server's value minus the baseline to the 64-bit
+value, and the server's value becomes the next baseline: the server keeps counting from what it
+holds until the player loads again. time_since stats are not counts, so they are loaded clamped and
+saved exactly as the server has them. Each session holds its own `PlayerStats`, so each connection
+counts from what it loaded.
+
+The stats events carry only a UUID (taken from the stats file name), not a `Player`:
+
+- **Loading.** The server loads stats while constructing the player, just before loading
+  advancements, so there is no session or `Player` yet. If a login is expected for the UUID, the
+  stats are held until the advancement load, where the new kept session takes them. A kept session
+  with nothing to take (loading or parsing failed, or no stats load came first) fails as it starts.
+  Otherwise the player would play with whatever stats the server loaded instead, and those would
+  overwrite the 64-bit values in redis. A stats load with no login expected is another plugin
+  reading an offline player's stats, or a fake player. Neither is supported: it gets nothing from
+  redis, so the server falls back to its own stats file. A read that comes while a login is
+  expected cannot be told apart from the login's own load: it is served and held, and the login's
+  load then replaces it.
+- **Saving.** A full save fires the stats save between the playerdata and advancements saves,
+  for a player online here: the server saves a player before removing them, even when they quit.
+  The playerdata save marks the session when it pushes, and the stats save pushes only if that
+  mark is there, taking it. A stats save for a player not online here is another plugin changing
+  an offline player's stats, which is not supported: it is cancelled and logged, with a stack
+  trace naming the responsible plugin. The advancements save ends
+  the full save; if no stats save happened during it (e.g. `stats.disable-saving` is set in
+  spigot.yml), an error is logged and the advancements write pushes the newest saved stats again,
+  keeping the stats list aligned. A stats save whose JSON can't be processed does the same rather
+  than save the server's values, which may be wrapped: only that save's counts are lost. In both
+  cases the baseline is left alone, so the next stats save still counts everything since it.
+
+Since a save adds what the server counted since the baseline, any change the server makes is
+treated as a delta: `Player#setStatistic(stat, 0)` on a stat at or past 2^30 subtracts what the
+server held rather than resetting the 64-bit value, and spigot.yml's `forced-stats` counts as
+progress.
+
+A player with no stats in redis loads the server's own stats file if one exists, and their first
+save copies it into redis. Those files were per shard, so only the stats from the first shard the
+player joins are kept; merging every shard's files into redis beforehand is up to the operator.
+Restoring a save that has no stats (one from before stats were stored in redis: a stash, a
+rollback past the start of the stats list, or an offline edit without stats) pushes the player's
+current stats again, so the stats list stays aligned with the others. For a handoff that is the
+stats head after the player's final save (the `D` op of the fenced write), so nothing they did
+before leaving is lost.
+
+This plugin's jar carries the stats event classes to compile against, so whether the server has
+them can't be told by looking them up: at startup the plugin checks that the class it sees is not
+its own copy, and refuses to enable if it is. Otherwise no stats load would ever fire, and every
+login would fail as it starts.
 
 ## Session leases
 
@@ -470,13 +526,21 @@ for a new version, run `javap -c` on the paperweight-mapped server jar (under
 `PlayerList` and the `Server*PacketListenerImpl` classes.
 
 - **Login.** AsyncPlayerPreLoginEvent fires on an async thread. Then, on the main thread, the
-  ServerPlayer is constructed, which loads advancements (PlayerAdvancementDataLoadEvent). Then
+  ServerPlayer is constructed, which loads stats (ServerStatsDataLoadEvent, from monumenta-mixins'
+  ServerStatsCounterMixin) and then advancements (PlayerAdvancementDataLoadEvent). The stats come
+  from `PlayerList.getPlayerStats`, which reuses the stats of a player already in the game with
+  the same UUID instead of loading them; pre-login has already disconnected any such player. Then
   PlayerLoginEvent fires. Then `PlayerList.disconnectAllPlayersWithProfile` kicks any player
   already in the game with the same UUID. That is too late, because the new player's
   advancements have already loaded, which is why pre-login closes an old connection itself. A
   configuration phase follows. Then `placeNewPlayer` runs: PlayerDataLoadEvent, the player
   becomes visible, then PlayerJoinEvent.
-- **Save.** `PlayerList.save` fires PlayerDataSaveEvent, then PlayerAdvancementDataSaveEvent.
+- **Save.** `PlayerList.save` fires PlayerDataSaveEvent, then ServerStatsDataSaveEvent, then
+  PlayerAdvancementDataSaveEvent. `Player#saveData` saves only the playerdata.
+- **Offline stats.** CraftOfflinePlayer's statistic methods, for a player not in the game,
+  construct a stats counter (firing the stats load), and its setters save it (firing the stats
+  save) outside any full save. For a player in the game they use the player's own stats and
+  save nothing.
 - **Disconnect.** `PlayerList.remove` fires PlayerQuitEvent, saves the player synchronously, and
   removes them. Only after that does PlayerConnectionCloseEvent fire. So when a session ends,
   its final save has already been handed to redis.
@@ -497,4 +561,5 @@ for a new version, run `javap -c` on the paperweight-mapped server jar (under
   network has already stopped, so `onDisable` waits on every registered session.
 - **Datapack reload.** `reloadResources` saves each player's advancements on their own, reloads
   them (firing the advancement load again), then fires ServerResourcesReloadedEvent. The plugin
-  makes a full save at that event, which pairs the lone advancements entry.
+  makes a full save at that event, which pairs the lone advancements entry. Stats are not
+  touched.
