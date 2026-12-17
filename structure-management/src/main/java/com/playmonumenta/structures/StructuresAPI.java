@@ -1,6 +1,7 @@
 package com.playmonumenta.structures;
 
-import com.fastasyncworldedit.core.extent.clipboard.DiskOptimizedClipboard;
+import com.fastasyncworldedit.core.extent.clipboard.CPUOptimizedClipboard;
+import com.fastasyncworldedit.core.extent.clipboard.SimpleClipboard;
 import com.fastasyncworldedit.core.extent.processor.lighting.RelightMode;
 import com.playmonumenta.common.LocUtil;
 import com.playmonumenta.structures.utils.CommandUtils;
@@ -13,6 +14,7 @@ import com.sk89q.worldedit.extent.clipboard.BlockArrayClipboard;
 import com.sk89q.worldedit.extent.clipboard.Clipboard;
 import com.sk89q.worldedit.extent.clipboard.io.ClipboardFormat;
 import com.sk89q.worldedit.extent.clipboard.io.ClipboardFormats;
+import com.sk89q.worldedit.extent.clipboard.io.ClipboardReader;
 import com.sk89q.worldedit.extent.clipboard.io.ClipboardWriter;
 import com.sk89q.worldedit.function.RegionFunction;
 import com.sk89q.worldedit.function.operation.ForwardExtentCopy;
@@ -29,6 +31,7 @@ import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import java.io.BufferedOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.util.Deque;
 import java.util.EnumSet;
@@ -133,11 +136,16 @@ public class StructuresAPI {
 					future.completeExceptionally(new Exception("Could not find structure format " + FORMAT));
 					return;
 				}
-				Clipboard newClip = format.load(file);
+				// Read into memory: FAWE's default output is a disk clipboard file that nothing deletes
+				Clipboard newClip;
+				try (ClipboardReader reader = format.getReader(new FileInputStream(file))) {
+					newClip = reader.read(UUID.randomUUID(), dimensions -> new CPUOptimizedClipboard(
+						new CuboidRegion(null, BlockVector3.ZERO, dimensions.subtract(BlockVector3.ONE), false)));
+				}
 				if (newClip instanceof BlockArrayClipboard) {
 					clipboard = (BlockArrayClipboard) newClip;
-				} else if (newClip instanceof DiskOptimizedClipboard) {
-					clipboard = ((DiskOptimizedClipboard) newClip).toClipboard();
+				} else if (newClip instanceof SimpleClipboard simpleClipboard) {
+					clipboard = new BlockArrayClipboard(simpleClipboard, BlockVector3.ZERO);
 				} else {
 					future.completeExceptionally(new Exception("Loaded unknown clipboard type: " + newClip.getClass()));
 					return;
@@ -287,7 +295,7 @@ public class StructuresAPI {
 				/* Copy on an async thread now that all chunks are loaded */
 				Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
 					try {
-						BlockArrayClipboard clipboard = new BlockArrayClipboard(cReg);
+						BlockArrayClipboard clipboard = new BlockArrayClipboard(cReg, new CPUOptimizedClipboard(cReg));
 						clipboard.setOrigin(cReg.getMinimumPoint());
 
 						/* Copy the region (including entities and biomes) into the clipboard object */
