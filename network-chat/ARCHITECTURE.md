@@ -28,7 +28,7 @@ flowchart LR
 |---|---|
 | `Channel` and subclasses | One channel: who may talk and listen, which players a message is for, how it is shown |
 | `ChannelManager` | Loading, saving and naming channels; applies channel updates from other shards |
-| `Message` | One message: sender, channel, text, extra data (origin shard, world, team, whisper receiver) |
+| `Message` | One message: sender, channel, text, extra data (origin shard, content, world, team, whisper receiver) |
 | `MessageManager` | Sends messages to every shard, receives them, deletions and chat clears |
 | `PlayerState` | One player's chat state: channels joined and watched, active channel, settings, ignores, paused |
 | `PlayerChatHistory` | What a player has been shown, so chat can be redrawn |
@@ -54,7 +54,7 @@ flowchart LR
 |---|---|
 | `ChannelGlobal` | Everyone with access, on every shard |
 | `ChannelAnnouncement` | Everyone with access, ignoring the sender or not; only those given chat access may talk. The sender is not shown |
-| `ChannelLocal` | Players on the shard it was sent from |
+| `ChannelLocal` | Players in the same content it was sent from (or on the same shard for non-player senders) |
 | `ChannelWorld` | Players in the world it was sent from |
 | `ChannelParty` | Its members |
 | `ChannelTeam` | Members of a scoreboard team, created on first `/teammsg` |
@@ -166,8 +166,8 @@ small clock differences between shards neither lose nor repeat messages.
 
 The replay happens at the end of the join, once other plugins have set the player up on the
 shard (their team, their world), and goes through the same `isAudience` and `mayListen` checks
-as live chat. So a player arriving on shard B sees B's local chat from the hold, not A's, and
-team, party and whisper rules apply as they would have. A replayed whisper sets the reply
+as live chat. So a player arriving on shard B sees local chat for their content from the hold,
+regardless of shard, and team, party and whisper rules apply as they would have. A replayed whisper sets the reply
 target. A player who logs out and back in within that window gets the same replay.
 
 ## Messages between shards
