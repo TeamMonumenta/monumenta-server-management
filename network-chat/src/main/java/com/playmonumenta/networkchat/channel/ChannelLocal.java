@@ -2,6 +2,7 @@ package com.playmonumenta.networkchat.channel;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 import com.playmonumenta.networkchat.ChannelManager;
 import com.playmonumenta.networkchat.Message;
 import com.playmonumenta.networkchat.MessageManager;
@@ -14,6 +15,7 @@ import com.playmonumenta.networkchat.channel.property.ChannelAccess;
 import com.playmonumenta.networkchat.commands.ChatCommand;
 import com.playmonumenta.networkchat.utils.CommandUtils;
 import com.playmonumenta.networkchat.utils.MessagingUtils;
+import com.playmonumenta.redissync.MonumentaRedisSyncAPI;
 import dev.jorel.commandapi.arguments.Argument;
 import dev.jorel.commandapi.arguments.BooleanArgument;
 import dev.jorel.commandapi.arguments.GreedyStringArgument;
@@ -30,7 +32,7 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 import org.jetbrains.annotations.Nullable;
 
-// A channel visible only to this shard (and moderators who opt in from elsewhere)
+// A channel visible only to players in the same content (and the same shard for non-player senders)
 public class ChannelLocal extends Channel implements ChannelAutoJoin, ChannelPermissionNode {
 	public static final String CHANNEL_CLASS_ID = "local";
 
@@ -206,6 +208,10 @@ public class ChannelLocal extends Channel implements ChannelAutoJoin, ChannelPer
 
 		JsonObject extraData = new JsonObject();
 		extraData.addProperty("fromShard", NetworkChatPlugin.getShardName());
+		CommandSender callee = CommandUtils.getCallee(sender);
+		if (callee instanceof Player player) {
+			extraData.addProperty("fromContent", MonumentaRedisSyncAPI.getPlayerContentData(player).getId());
+		}
 
 		@Nullable Message message = Message.createMessage(this, sender, extraData, messageText);
 		if (message == null) {
@@ -231,7 +237,14 @@ public class ChannelLocal extends Channel implements ChannelAutoJoin, ChannelPer
 	@Override
 	protected boolean isAudience(Player player, Message message) {
 		// TODO Chat spy here
-		return Objects.equals(NetworkChatPlugin.getShardName(), getOriginShard(message));
+		JsonObject extraData = message.getExtraData();
+		JsonElement fromContent = extraData == null ? null : extraData.get("fromContent");
+		if (!(fromContent instanceof JsonPrimitive fromContentPrimitive) || !fromContentPrimitive.isString()) {
+			// Non-player senders and messages from older shards keep shard scoping
+			return Objects.equals(NetworkChatPlugin.getShardName(), getOriginShard(message));
+		}
+		String playerContent = MonumentaRedisSyncAPI.getPlayerContentData(player).getId();
+		return playerContent.equals(fromContentPrimitive.getAsString());
 	}
 
 	@Override
