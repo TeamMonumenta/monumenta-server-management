@@ -1389,8 +1389,15 @@ public class MonumentaRedisSyncAPI {
 		return future;
 	}
 
-	/**/
-	public static CompletableFuture<Map<String, Long>> getPlayerStats (UUID uuid) {
+	/**
+	 * Get a map full of all player statistic values that are greater than zero.
+	 * * <p>
+	 * If player is online, will pull them from the current stats. This work will be done on the main thread (will take several milliseconds).
+	 * If player is offline, will pull them from the most recent redis save on an async thread, then compose them into a map (basically no main thread time)
+	 * <p>
+	 * The return future will always complete on the main thread with either results or an exception.
+	 */
+	public static CompletableFuture<Map<String, Long>> getPlayerStats(UUID uuid) {
 		CompletableFuture<Map<String, Long>> future = new CompletableFuture<>();
 
 		Plugin mrs = DataEventListener.getPlugin();
@@ -1451,6 +1458,9 @@ public class MonumentaRedisSyncAPI {
 							stats.put(statisticKey + "/" + eType.getKey(), value);
 						}
 					}
+					default -> {
+						continue;
+					}
 				}
 
 			}
@@ -1498,7 +1508,7 @@ public class MonumentaRedisSyncAPI {
 		return future;
 	}
 
-	public static CompletableFuture<Map<String, Long>> getPlayerStats (Player player) {
+	public static CompletableFuture<Map<String, Long>> getPlayerStats(Player player) {
 		return getPlayerStats(player.getUniqueId());
 	}
 
