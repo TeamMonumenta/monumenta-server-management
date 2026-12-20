@@ -92,8 +92,19 @@ public class RespawningStructure implements Comparable<RespawningStructure> {
 	// If this is a path, it must be one of mSpecialVariants (not in generic variants!)
 	private @Nullable String mNextRespawnPath;
 
+	// Which variant is currently spawned
+	// Used to select and remake the correct spawnerBreakTrigger
+	private @Nullable String mCurrentPath;
+
+	// Represents the currently active spawner break trigger
 	// If this is non-null, then some action happens when players break some number of spawners
 	private @Nullable SpawnerBreakTrigger mSpawnerBreakTrigger;
+
+	// The default spawner config, use if no variant specific config is provided
+	private @Nullable Map<String, Object> mDefaultSpawnerBreakConfig;
+	// The map of variant specific configs
+	private final Map<String, Map<String, Object>> mVariantSpawnerBreakConfigs =
+		new LinkedHashMap<>();
 
 	@Override
 	public int compareTo(RespawningStructure other) {
@@ -138,22 +149,52 @@ public class RespawningStructure implements Comparable<RespawningStructure> {
 			String nextRespawnPath = shardState != null && shardState.isString("next_respawn_path")
 				? shardState.getString("next_respawn_path") : null;
 
-			SpawnerBreakTrigger spawnerBreakTrigger = null;
-			if (config.isConfigurationSection("spawner_break_trigger")) {
-				// fromConfig defaults spawner_count_remaining to spawner_count when key is absent
-				spawnerBreakTrigger = SpawnerBreakTrigger.fromConfig(
-					config.getConfigurationSection("spawner_break_trigger"));
-				// Override with persisted count if available
-				if (shardState != null && shardState.isInt("spawner_count_remaining")) {
-					spawnerBreakTrigger.mSpawnerCountRemaining = shardState.getInt("spawner_count_remaining");
+			List<String> genericPaths = config.getStringList("structure_paths");
+
+			if (genericPaths.isEmpty()) {
+				throw new Exception("No structures specified for '" + configLabel + "'");
+			}
+
+			String currentPath = shardState != null && shardState.isString("current_path")
+				? shardState.getString("current_path")
+				: genericPaths.getFirst();
+
+			// default spawner break config to fall back on
+			@Nullable Map<String, Object> defaultSpawnerBreakConfig = null;
+			if (config.getConfigurationSection("spawner_break_trigger") != null) {
+				defaultSpawnerBreakConfig = configToMap(config.getConfigurationSection("spawner_break_trigger"));
+			}
+
+			// additionally assign the variant spawner map here
+			@Nullable Map<String, Map<String, Object>> variantSpawnerBreakConfig = new LinkedHashMap<>();
+			if (config.isConfigurationSection("variant_spawner_break_triggers")) {
+				ConfigurationSection variantSpawnerBreakSection = config.getConfigurationSection("variant_spawner_break_triggers");
+				if (variantSpawnerBreakSection != null) {
+					for (String key: variantSpawnerBreakSection.getKeys(false)) {
+						variantSpawnerBreakConfig.put(key, configToMap(variantSpawnerBreakSection.getConfigurationSection(key)));
+					}
 				}
 			}
 
 			return withParameters(plugin, world, config.getInt("extra_detection_radius"), configLabel,
-					config.getString("name"), config.getStringList("structure_paths"),
+					config.getString("name"), genericPaths,
 					new Vector(config.getInt("x"), config.getInt("y"), config.getInt("z")),
 					config.getInt("respawn_period"), ticksLeft,
-					postRespawnCommand, specialPaths, nextRespawnPath, spawnerBreakTrigger);
+					postRespawnCommand, specialPaths, nextRespawnPath, currentPath,
+					defaultSpawnerBreakConfig, variantSpawnerBreakConfig).thenApply(structure -> {
+					// make sure the spawner_count_remaining is updated
+					if (shardState != null && shardState.isInt("spawner_count_remaining")
+						&& structure.mSpawnerBreakTrigger != null) {
+						int remaining = shardState.getInt("spawner_count_remaining");
+
+						if (remaining >= 0 && remaining <= structure.mSpawnerBreakTrigger.mSpawnerCount) {
+							structure.mSpawnerBreakTrigger.mSpawnerCountRemaining = remaining;
+						} else {
+							MMLog.warning("Invalid spawner_count_remaining for structure '" + configLabel + "'");
+						}
+					}
+					return structure;
+				});
 		} catch (Exception ex) {
 			future.completeExceptionally(ex);
 			return future;
@@ -173,7 +214,9 @@ public class RespawningStructure implements Comparable<RespawningStructure> {
 		@Nullable String postRespawnCommand,
 		@Nullable List<String> specialPaths,
 		@Nullable String nextRespawnPath,
-		@Nullable SpawnerBreakTrigger spawnerBreakTrigger
+		@Nullable String currentPath,
+		@Nullable Map<String, Object> defaultSpawnerBreakConfig,
+		@Nullable Map<String, Map<String, Object>> variantSpawnerBreakConfigs
 	) {
 
 		CompletableFuture<RespawningStructure> future = new CompletableFuture<>();
@@ -183,15 +226,12 @@ public class RespawningStructure implements Comparable<RespawningStructure> {
 				throw new Exception("Minimum respawn_period value is 200 ticks");
 			}
 
-			if (genericPaths.isEmpty()) {
-				throw new Exception("No structures specified for '" + configLabel + "'");
-			}
-
 			RespawningStructure structure = new RespawningStructure(world, extraRadius,
 				configLabel, name, genericPaths,
 				loadPos, respawnTime, ticksLeft,
 				postRespawnCommand,
-				nextRespawnPath, spawnerBreakTrigger);
+				nextRespawnPath, currentPath,
+				defaultSpawnerBreakConfig, variantSpawnerBreakConfigs);
 
 			// Load the first schematic to get its size and structure void blocks, scanning it on the async thread that loaded it
 			return StructuresAPI.loadStructure(structure.mGenericVariants.get(0), (clipboard) -> {
@@ -257,7 +297,9 @@ public class RespawningStructure implements Comparable<RespawningStructure> {
 								int ticksLeft,
 								@Nullable String postRespawnCommand,
 								@Nullable String nextRespawnPath,
-								@Nullable SpawnerBreakTrigger spawnerBreakTrigger) {
+								@Nullable String currentPath,
+								@Nullable Map<String, Object> defaultSpawnerBreakConfig,
+								@Nullable Map<String, Map<String, Object>> variantSpawnerBreakConfigs) {
 		mWorld = world;
 		mRandom = new Random();
 		mConfigLabel = configLabel;
@@ -267,7 +309,13 @@ public class RespawningStructure implements Comparable<RespawningStructure> {
 		mRespawnTime = respawnTime;
 		mTicksLeft = ticksLeft;
 		mPostRespawnCommand = postRespawnCommand;
-		mSpawnerBreakTrigger = spawnerBreakTrigger;
+		mSpawnerBreakTrigger = null;
+		mCurrentPath = currentPath;
+		mDefaultSpawnerBreakConfig = defaultSpawnerBreakConfig;
+		if (variantSpawnerBreakConfigs != null) {
+			mVariantSpawnerBreakConfigs.putAll(variantSpawnerBreakConfigs);
+		}
+		setCurrentSpawnerBreakTrigger(mCurrentPath);
 		mForcedRespawn = false;
 		mPlayerNearbyLastTick = NearbyState.UNKNOWN;
 		mConquered = false;
@@ -306,6 +354,26 @@ public class RespawningStructure implements Comparable<RespawningStructure> {
 		mNextRespawnPath = nextRespawnPath;
 	}
 
+	private void setCurrentSpawnerBreakTrigger(@Nullable String path) {
+		Map<String, Object> config =
+			mVariantSpawnerBreakConfigs.getOrDefault(
+				path,
+				mDefaultSpawnerBreakConfig
+			);
+
+		if (config == null) {
+			mSpawnerBreakTrigger = null;
+			return;
+		}
+
+		try {
+			mSpawnerBreakTrigger = SpawnerBreakTrigger.fromConfig(config);
+		} catch (Exception e) {
+			MMLog.severe("Error when setting new spawner break trigger: " + e.getMessage());
+			mSpawnerBreakTrigger = null;
+		}
+	}
+
 	public void respawn() {
 		final String respawnPath;
 
@@ -325,9 +393,11 @@ public class RespawningStructure implements Comparable<RespawningStructure> {
 		mTicksLeft = mRespawnTime;
 
 		// If we are tracking spawners for this structure, reset the count
+		/*
 		if (mSpawnerBreakTrigger != null) {
 			mSpawnerBreakTrigger.resetCount();
 		}
+		 */
 
 		if (!mForcedRespawn) {
 			mLastPlayerRespawn = null;
@@ -346,6 +416,8 @@ public class RespawningStructure implements Comparable<RespawningStructure> {
 			if (exception != null) {
 				MMLog.severe("Failed to respawn structure '" + mConfigLabel + "'", exception);
 			} else {
+				mCurrentPath = respawnPath;
+				setCurrentSpawnerBreakTrigger(respawnPath);
 				StructureRespawnEvent event = new StructureRespawnEvent(this, mForcedRespawn, mConquered);
 				Bukkit.getPluginManager().callEvent(event);
 				if (mPostRespawnCommand != null) {
@@ -486,10 +558,32 @@ public class RespawningStructure implements Comparable<RespawningStructure> {
 		if (!mSpecialVariants.isEmpty()) {
 			configMap.put("structure_special_paths", mSpecialVariants);
 		}
+		/*
 		if (mSpawnerBreakTrigger != null) {
 			configMap.put("spawner_break_trigger", mSpawnerBreakTrigger.getConfig());
 		}
+		*/
+		if (mDefaultSpawnerBreakConfig != null) {
+			configMap.put("spawner_break_trigger", mDefaultSpawnerBreakConfig);
+		}
+		if (!mVariantSpawnerBreakConfigs.isEmpty()) {
+			configMap.put(
+				"variant_spawner_break_triggers",
+				mVariantSpawnerBreakConfigs
+			);
+		}
 		return configMap;
+	}
+
+	private static Map<String, Object> configToMap(ConfigurationSection config) {
+		Map<String, Object> map = new LinkedHashMap<>();
+		if (config == null) {
+			return map;
+		}
+		for (String key : config.getKeys(false)) {
+			map.put(key, config.get(key));
+		}
+		return map;
 	}
 
 	public Map<String, Object> getShardState() {
@@ -497,6 +591,10 @@ public class RespawningStructure implements Comparable<RespawningStructure> {
 		stateMap.put("ticks_until_respawn", mTicksLeft);
 		if (mNextRespawnPath != null) {
 			stateMap.put("next_respawn_path", mNextRespawnPath);
+		}
+		// Need to store current path so mSpawnerBreakTrigger can be reconstructed.
+		if (mCurrentPath != null) {
+			stateMap.put("current_path", mCurrentPath);
 		}
 		if (mSpawnerBreakTrigger != null) {
 			stateMap.put("spawner_count_remaining", mSpawnerBreakTrigger.mSpawnerCountRemaining);
@@ -575,7 +673,15 @@ public class RespawningStructure implements Comparable<RespawningStructure> {
 	}
 
 	public void setSpawnerBreakTrigger(@Nullable SpawnerBreakTrigger trigger) {
-		mSpawnerBreakTrigger = trigger;
+		mDefaultSpawnerBreakConfig = trigger == null ? null : trigger.getConfig(); // We love ternary operators
+	}
+
+	public void setVariantSpawnerBreakTrigger(String path, @Nullable SpawnerBreakTrigger trigger) {
+		if (trigger == null) {
+			mVariantSpawnerBreakConfigs.remove(path);
+		} else {
+			mVariantSpawnerBreakConfigs.put(path, trigger.getConfig());
+		}
 	}
 
 	public void conquerStructure() {
