@@ -41,8 +41,11 @@ import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
+import org.bukkit.Material;
+import org.bukkit.Statistic;
 import org.bukkit.World;
 import org.bukkit.command.CommandSender;
+import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.scoreboard.Objective;
@@ -1386,7 +1389,124 @@ public class MonumentaRedisSyncAPI {
 		return future;
 	}
 
-	/*
+	/**/
+	public static CompletableFuture<Map<String, Long>> getPlayerStats (UUID uuid) {
+		CompletableFuture<Map<String, Long>> future = new CompletableFuture<>();
+
+		Plugin mrs = DataEventListener.getPlugin();
+		Player player = Bukkit.getPlayer(uuid);
+		if (player != null) {
+			Map<String, Long> stats = new HashMap<>();
+			for (Statistic statistic : Statistic.values()) {
+				String statisticKey = statistic.getKey().toString();
+				switch (statistic.getType()) {
+					case UNTYPED -> {
+						long value = player.getStatistic(statistic);
+						if (value > 0) {
+							//Bukkit has different values from minecraft
+							statisticKey = switch (statistic) {
+								case PLAY_ONE_MINUTE -> "minecraft:play_time";
+								case TOTAL_WORLD_TIME -> "minecraft:total_world_time";
+								case TIME_SINCE_DEATH -> "minecraft:time_since_death";
+								case TIME_SINCE_REST -> "minecraft:time_since_rest";
+								default -> statisticKey;
+							};
+
+							stats.put("minecraft:custom/" + statisticKey, value);
+						}
+					}
+					case ITEM -> {
+						for (Material mat : Material.values()) {
+							if (!mat.isItem()) {
+								continue;
+							}
+							long value = player.getStatistic(statistic, mat);
+							if (value <= 0) {
+								continue;
+							}
+							stats.put(statisticKey + "/" + mat.getKey(), value);
+						}
+					}
+					case BLOCK -> {
+						for (Material mat : Material.values()) {
+							if (!mat.isBlock()) {
+								continue;
+							}
+							long value = player.getStatistic(statistic, mat);
+							if (value <= 0) {
+								continue;
+							}
+							stats.put(statisticKey + "/" + mat.getKey(), value);
+						}
+					}
+					case ENTITY -> {
+						for (EntityType eType : EntityType.values()) {
+							if (eType == EntityType.UNKNOWN) {
+								continue;
+							}
+							long value = player.getStatistic(statistic, eType);
+							if (value <= 0) {
+								continue;
+							}
+							stats.put(statisticKey + "/" + eType.getKey(), value);
+						}
+					}
+				}
+
+			}
+			future.complete(stats);
+			return future;
+		}
+
+		try (RedisAPI.BorrowedCommands<String, String> conn = RedisAPI.borrow()) {
+			conn.lindex(getRedisStatsPath(uuid), 0)
+				.thenApply(
+					(statsData) -> {
+						Map<String, Long> stats = new HashMap<>();
+
+						if (statsData == null) {
+							MMLog.warning("No stats data for user with an id of " + uuid);
+							return stats;
+						}
+						JsonObject root = new Gson().fromJson(statsData, JsonObject.class);
+						JsonObject statsElement = root.getAsJsonObject("stats");
+						if (statsElement == null) {
+							return stats;
+						}
+
+						for (Map.Entry<String, JsonElement> entry : statsElement.getAsJsonObject().entrySet()) {
+							JsonElement wrapper = entry.getValue();
+							for (Map.Entry<String, JsonElement> subEntry : wrapper.getAsJsonObject().entrySet()) {
+								JsonElement value = subEntry.getValue();
+								if (value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber()) {
+									stats.put(entry.getKey() + "/" + subEntry.getKey(), value.getAsJsonPrimitive().getAsLong());
+								}
+							}
+						}
+
+						return stats;
+					})
+				.whenComplete((statsMap, ex) -> Bukkit.getScheduler().runTask(mrs, () -> {
+					if (ex != null) {
+						future.completeExceptionally(ex);
+					} else {
+						future.complete(statsMap);
+					}
+				}));
+		}
+
+		return future;
+	}
+
+	public static CompletableFuture<Map<String, Long>> getPlayerStats (Player player) {
+		return getPlayerStats(player.getUniqueId());
+	}
+
+	public static CompletableFuture<Long> getPlayTime(UUID uuid) {
+		return getPlayerScores(uuid).thenApply(stats -> (long) stats.getOrDefault("minecraft:custom/minecraft:play_time", 0));
+	}
+
+		/*
 	 * Pushes an offline write onto every history list, but only if the newest history entry is still
 	 * the one expected. The check and push are one step, so nothing can save in between.
 	 * KEYS: data, advancements, scores, plugin data, content, history, session lease, stats. ARGV 1-6:
