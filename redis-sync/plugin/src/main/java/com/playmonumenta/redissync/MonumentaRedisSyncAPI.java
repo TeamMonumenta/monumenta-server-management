@@ -1399,74 +1399,7 @@ public class MonumentaRedisSyncAPI {
 	 */
 	public static CompletableFuture<Map<String, Long>> getPlayerStats(UUID uuid) {
 		CompletableFuture<Map<String, Long>> future = new CompletableFuture<>();
-
 		Plugin mrs = DataEventListener.getPlugin();
-		Player player = Bukkit.getPlayer(uuid);
-		if (player != null) {
-			Map<String, Long> stats = new HashMap<>();
-			for (Statistic statistic : Statistic.values()) {
-				String statisticKey = statistic.getKey().toString();
-				switch (statistic.getType()) {
-					case UNTYPED -> {
-						long value = player.getStatistic(statistic);
-						if (value > 0) {
-							//Bukkit has different values from minecraft
-							statisticKey = switch (statistic) {
-								case PLAY_ONE_MINUTE -> "minecraft:play_time";
-								case TOTAL_WORLD_TIME -> "minecraft:total_world_time";
-								case TIME_SINCE_DEATH -> "minecraft:time_since_death";
-								case TIME_SINCE_REST -> "minecraft:time_since_rest";
-								default -> statisticKey;
-							};
-
-							stats.put("minecraft:custom/" + statisticKey, value);
-						}
-					}
-					case ITEM -> {
-						for (Material mat : Material.values()) {
-							if (!mat.isItem()) {
-								continue;
-							}
-							long value = player.getStatistic(statistic, mat);
-							if (value <= 0) {
-								continue;
-							}
-							stats.put(statisticKey + "/" + mat.getKey(), value);
-						}
-					}
-					case BLOCK -> {
-						for (Material mat : Material.values()) {
-							if (!mat.isBlock()) {
-								continue;
-							}
-							long value = player.getStatistic(statistic, mat);
-							if (value <= 0) {
-								continue;
-							}
-							stats.put(statisticKey + "/" + mat.getKey(), value);
-						}
-					}
-					case ENTITY -> {
-						for (EntityType eType : EntityType.values()) {
-							if (eType == EntityType.UNKNOWN) {
-								continue;
-							}
-							long value = player.getStatistic(statistic, eType);
-							if (value <= 0) {
-								continue;
-							}
-							stats.put(statisticKey + "/" + eType.getKey(), value);
-						}
-					}
-					default -> {
-						continue;
-					}
-				}
-
-			}
-			future.complete(stats);
-			return future;
-		}
 
 		try (RedisAPI.BorrowedCommands<String, String> conn = RedisAPI.borrow()) {
 			conn.lindex(getRedisStatsPath(uuid), 0)
