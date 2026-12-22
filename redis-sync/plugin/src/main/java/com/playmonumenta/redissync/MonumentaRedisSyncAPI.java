@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -1387,9 +1388,11 @@ public class MonumentaRedisSyncAPI {
 	}
 
 	/**
-	 * Get a map full of all player statistic values that are greater than zero.
-	 * * <p>
-	 * If player is online or offline, will pull them from the most recent redis save on an async thread, then compose them into a map (basically no main thread time)
+	 * Gets a map of all of a player's saved stats, with keys like "minecraft:custom/minecraft:play_time".
+	 * Empty if the player has no saved stats.
+	 * <p>
+	 * Always pulled from the most recent redis save, on an async thread. If the player is online, whatever they did
+	 * since that save is not included.
 	 * <p>
 	 * The return future will always complete on the main thread with either results or an exception.
 	 */
@@ -1441,11 +1444,16 @@ public class MonumentaRedisSyncAPI {
 		return getPlayerStats(player.getUniqueId());
 	}
 
-	public static CompletableFuture<Long> getPlayTime(UUID uuid) {
-		return getPlayerScores(uuid).thenApply(stats -> (long) stats.getOrDefault("minecraft:custom/minecraft:play_time", 0));
+	/**
+	 * Gets a player's play time in ticks, as of their most recent redis save, or empty if they have none saved.
+	 * <p>
+	 * The return future will always complete on the main thread with either results or an exception.
+	 */
+	public static CompletableFuture<Optional<Long>> getPlayTime(UUID uuid) {
+		return getPlayerStats(uuid).thenApply(stats -> Optional.ofNullable(stats.get("minecraft:custom/minecraft:play_time")));
 	}
 
-		/*
+	/*
 	 * Pushes an offline write onto every history list, but only if the newest history entry is still
 	 * the one expected. The check and push are one step, so nothing can save in between.
 	 * KEYS: data, advancements, scores, plugin data, content, history, session lease, stats. ARGV 1-6:
