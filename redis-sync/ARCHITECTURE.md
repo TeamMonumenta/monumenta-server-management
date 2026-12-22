@@ -64,7 +64,7 @@ cannot load until the logout's save is in.
 | `<domain>:playerdata:<uuid>:data`, `:advancements`, `:scores`, `:stats`, `:plugins`, `:content`, `:history` | History lists, newest first. Every full save pushes one entry onto each, so index *n* of every list is the same save. Monumenta's weekly update trims every list to its newest entry, to save memory, so a rollback can't reach past it |
 | `<domain>:playerdata:<uuid>:sharddata` | Hash: position and world per shard and world, outside the history |
 | `<domain>:session:<uuid>` | The session lease: the token of the session that may save, with a TTL |
-| `<domain>:session:<uuid>:writer` | The token of the last session that saved the player, kept an hour |
+| `<domain>:session:<uuid>:writer` | The *last writer*: the token of the last session that took the lease or saved under it, kept an hour |
 | `<domain>:stash` | Hash of stashed saves, by name |
 | `<domain>:bungee:locations` | Hash: each player's last server, kept by the proxy |
 
@@ -336,8 +336,8 @@ stateDiagram-v2
     [*] --> pending: pre-login takes it (SET NX PX, waiting up to 20s)
     pending --> held: first load event: the session takes the token
     pending --> [*]: login refused later, or never loads: released
-    held --> held: heartbeat or fenced save: renewed, or taken again if missing and no other session saved since
-    held --> lost: another session holds it, or saved since
+    held --> held: heartbeat or fenced save: renewed, or taken again if missing and no other session took it since
+    held --> lost: another session holds it, or took it since
     lost --> [*]: session failed and kicked, nothing more written
     held --> [*]: session ended: released, after its writes
     held --> [*]: shard stops renewing (crash, hang): expires after 90s
@@ -359,8 +359,9 @@ stateDiagram-v2
   exists.
 - **Fenced.** Every save, and a handoff's replacement, is one script that writes only if the
   session's token holds the lease, or the lease is missing and the last writer
-  (`<domain>:session:<uuid>:writer`) is this session or nobody (then it takes it again). The
-  script records the writer. A session whose shard hung past the TTL, while the player logged in
+  (`<domain>:session:<uuid>:writer`) is this session or nobody (then it takes it again). Taking the
+  lease records the writer too, so a session can also take a missing lease again before its first
+  save, when the player's last save was on another shard. A session whose shard hung past the TTL, while the player logged in
   elsewhere, therefore writes nothing when it resumes, even if the other session has already
   left and released the lease: the script fails with `LEASE_LOST`, and the session is kicked.
 - **Released** as the session ends, by a script sent behind every write it made, on the same
@@ -369,7 +370,7 @@ stateDiagram-v2
   more, as a write could take the lease again (its token is the last writer). Shutdown releases
   every session's lease the same way, behind its writes, and every pending login's.
 - **Missing** (redis restarted, a moderator cleared it) is not an error: the holder's next save or
-  heartbeat takes it again, unless someone else has taken it or saved the player meanwhile.
+  heartbeat takes it again, unless another session has taken it meanwhile, even if it has left again.
 - **Offline edits** are refused while a lease exists, since the player is then online somewhere.
 
 Lettuce resends commands not acknowledged when it reconnects, in order. A final save resent after
@@ -529,9 +530,9 @@ replays what they missed on arrival, from the quit time it writes into the final
 | Proxy never acts on a request (unknown target) | The departure times out on the source; the player is told |
 | Source save slow | The proxy holds the player until the lease is released |
 | Source shard crashes | Its leases expire within 90 seconds; meanwhile the proxy holds a switching player, and other logins wait 20 seconds and are refused ("Your previous session is still saving") |
-| Source shard hangs, then resumes | As a crash; once the player is elsewhere, the resumed shard's saves fail with `LEASE_LOST` and nothing is written |
+| Source shard hangs, then resumes | As a crash; once a login elsewhere has taken the lease, even one that then failed, the resumed shard's saves fail with `LEASE_LOST` and nothing is written |
 | Lease left behind by a bug | Expires within 90 seconds; `/sessionlease <player> clear` frees it at once |
-| Redis loses the lease | The holder's next save or heartbeat takes it again, unless another session saved the player since |
+| Redis loses the lease | The holder's next save or heartbeat takes it again, unless another session took it since |
 | Proxy's redis stalls | Each lease check gives up after 5 seconds and connects anyway; the target's login decides |
 | Player clicks Disconnect during a hold | The source has already saved and released; they can rejoin at once |
 | Shard shuts down with players online | Saved and released in `onDisable`; pending handoffs written first |

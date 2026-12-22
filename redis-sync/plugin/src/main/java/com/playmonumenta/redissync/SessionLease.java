@@ -29,14 +29,17 @@ final class SessionLease {
 
 	private static final SecureRandom RANDOM = new SecureRandom();
 
-	/* How long the last writer of a player's data is remembered: longer than a shard can hang before it is restarted */
+	/*
+	 * The last writer is the last session that took a player's lease or wrote under it. It is remembered
+	 * for longer than a shard can hang before it is restarted.
+	 */
 	static final long WRITER_TTL_MILLIS = 60L * 60 * 1000;
 
 	/*
 	 * KEYS[1]: the lease, KEYS[2]: the last writer. ARGV[1]: token, ARGV[2]: TTL ms, ARGV[3]: history
 	 * length, ARGV[4]: writer TTL ms. Then ops: L key value (push and trim), D key (push the head again,
 	 * if any), S key value (replace list head), H key field value (hset). Writes only if the lease is
-	 * this token's, or free and no other session has written since this one (then takes it). Extends
+	 * this token's, or free and no other session has taken it since this one (then takes it). Extends
 	 * the lease and records the writer.
 	 */
 	static final String FENCED_WRITE_SCRIPT = """
@@ -44,7 +47,7 @@ final class SessionLease {
 		if holder ~= ARGV[1] then
 			if holder then return redis.error_reply('LEASE_LOST held by ' .. holder) end
 			local writer = redis.call('GET', KEYS[2])
-			if writer and writer ~= ARGV[1] then return redis.error_reply('LEASE_LOST written since by ' .. writer) end
+			if writer and writer ~= ARGV[1] then return redis.error_reply('LEASE_LOST taken since by ' .. writer) end
 		end
 		redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
 		redis.call('SET', KEYS[2], ARGV[1], 'PX', ARGV[4])
@@ -78,8 +81,8 @@ final class SessionLease {
 
 	/*
 	 * KEYS: n leases, then their n last-writer keys. ARGV[1]: TTL ms, ARGV[2]: how many of the first
-	 * leases may be taken again if missing (and no other session has written since), then a token per
-	 * lease. The rest are only extended. Returns the 1-based indexes of leases held or written by someone else.
+	 * leases may be taken again if missing (and no other session has taken them since), then a token per
+	 * lease. The rest are only extended. Returns the 1-based indexes of leases someone else holds or has taken since.
 	 */
 	private static final String RENEW_SCRIPT = """
 		local lost = {}
@@ -138,14 +141,17 @@ final class SessionLease {
 	}
 
 	/*
-	 * KEYS[1]: the lease, then LoginData's keys. ARGV[1]: token, ARGV[2]: TTL ms. Takes the lease if
-	 * it is free. If this token then holds it, also reads everything the login loads, which from
-	 * then on nothing but this login's session can write. Returns {holder, read...}.
+	 * KEYS[1]: the lease, KEYS[2]: the last writer, then LoginData's keys. ARGV[1]: token, ARGV[2]: TTL
+	 * ms, ARGV[3]: writer TTL ms. Takes the lease if it is free. If this token then holds it, also
+	 * records it as the last writer, so that it can take the lease again if it goes missing before its
+	 * first save, and reads everything the login loads, which from then on nothing but this login's
+	 * session can write. Returns {holder, read...}.
 	 */
 	private static final String ACQUIRE_SCRIPT = """
 		redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2])
 		local holder = redis.call('GET', KEYS[1])
 		if holder ~= ARGV[1] then return {holder} end
+		redis.call('SET', KEYS[2], ARGV[1], 'PX', ARGV[3])
 		""" + LoginData.READ_LUA + """
 		table.insert(read, 1, holder)
 		return read
@@ -161,8 +167,8 @@ final class SessionLease {
 	 * caller releases the token.
 	 */
 	static Acquired acquire(UUID uuid, String token) throws Exception {
-		String[] keys = Stream.concat(Stream.of(key(uuid)), Stream.of(LoginData.keys(uuid))).toArray(String[]::new);
-		byte[][] args = {bytes(token), bytes(Long.toString(TTL_MILLIS))};
+		String[] keys = Stream.concat(Stream.of(key(uuid), writerKey(uuid)), Stream.of(LoginData.keys(uuid))).toArray(String[]::new);
+		byte[][] args = {bytes(token), bytes(Long.toString(TTL_MILLIS)), bytes(Long.toString(WRITER_TTL_MILLIS))};
 		long deadline = System.currentTimeMillis() + mAcquireWaitMillis;
 		long sleep = 25;
 		while (true) {
@@ -186,7 +192,7 @@ final class SessionLease {
 	/**
 	 * Renews these leases (key: player, value: token): {@code retakable} ones are taken again if missing,
 	 * {@code extendOnly} ones (logins not yet loaded) only extended. Completes with the players whose
-	 * lease another session holds, or whose data another session wrote since.
+	 * lease another session holds, or has taken since.
 	 */
 	static CompletableFuture<List<UUID>> renew(Map<UUID, String> retakable, Map<UUID, String> extendOnly) {
 		if (retakable.isEmpty() && extendOnly.isEmpty()) {

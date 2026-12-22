@@ -138,6 +138,25 @@ public class SessionLeaseTest {
 		assertEquals(token, harness.leaseHolder(player.getUniqueId()));
 	}
 
+	/** So is one that goes missing before the session has saved, though the last to save was the player's session on the shard they came from */
+	@Test
+	void missingLeaseIsRetakenBeforeTheFirstSave(RedisSyncTestHarness harness) throws Exception {
+		harness.savedAndLeft("Tester", 3);
+		TestPlayer player = harness.join("Tester");
+		String key = SessionLease.key(player.getUniqueId());
+		String token = harness.leaseHolder(player.getUniqueId());
+
+		harness.redisDelete(key);
+		harness.tick((int) SessionLease.HEARTBEAT_TICKS);
+		harness.awaitWithTicks("the heartbeat takes it again", () -> String.valueOf(token).equals(harness.leaseHolder(player.getUniqueId())));
+
+		harness.redisDelete(key);
+		harness.setProgress(player, 4);
+		harness.disconnect(player);
+		harness.awaitSaved(player);
+		assertEquals(4, harness.savedProgress(player), "the save takes it again");
+	}
+
 	/** A session that lost its lease while hung, after which another session took and released it, must not write its older data */
 	@Test
 	void saveDoesNotRetakeALeaseAnotherSessionWroteUnder(RedisSyncTestHarness harness) throws Exception {
@@ -153,6 +172,23 @@ public class SessionLeaseTest {
 		harness.awaitWithTicks("kicked", () -> !player.isPlaced());
 		assertEquals(5, harness.savedProgress(player), "the stale save wrote nothing");
 		assertEquals(null, harness.leaseHolder(player.getUniqueId()), "and did not take the lease");
+	}
+
+	/** Nor if that session only took the lease and dropped before it saved: the newest login wins, at the cost of what this one had not saved */
+	@Test
+	void saveDoesNotRetakeALeaseAnotherLoginTookAndReleased(RedisSyncTestHarness harness) throws Exception {
+		TestPlayer player = harness.join("Tester");
+		harness.setProgress(player, 5);
+		MonumentaRedisSyncAPI.savePlayer(player);
+		harness.awaitSaved(player);
+
+		harness.redisDelete(SessionLease.key(player.getUniqueId()));
+		assertNotNull(SessionLease.acquire(player.getUniqueId(), ELSEWHERE).data());
+		SessionLease.release(player.getUniqueId(), ELSEWHERE).get();
+		harness.setProgress(player, 6);
+		MonumentaRedisSyncAPI.savePlayer(player);
+		harness.awaitWithTicks("kicked", () -> !player.isPlaced());
+		assertEquals(5, harness.savedProgress(player));
 	}
 
 	@Test
