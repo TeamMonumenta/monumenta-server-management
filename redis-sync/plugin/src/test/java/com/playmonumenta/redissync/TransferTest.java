@@ -58,6 +58,7 @@ public class TransferTest {
 		TestPlayer player = harness.join("Tester");
 		MonumentaRedisSyncAPI.sendPlayer(player, TARGET, new Location(player.getWorld(), 1000, 64, 1000));
 		harness.disconnect(player);
+		harness.awaitSaved(player);
 
 		String shardData = harness.redisHashGet(MonumentaRedisSyncAPI.getRedisPerShardDataPath(player),
 			MonumentaRedisSyncAPI.getRedisPerShardDataWorldKey(player.getWorld()));
@@ -114,6 +115,7 @@ public class TransferTest {
 		assertTrue(transferring(player));
 
 		harness.disconnect(player);
+		harness.awaitSaved(player);
 		String shardData = harness.redisHashGet(MonumentaRedisSyncAPI.getRedisPerShardDataPath(player),
 			MonumentaRedisSyncAPI.getRedisPerShardDataWorldKey(player.getWorld()));
 		JsonArray pos = JsonParser.parseString(String.valueOf(shardData)).getAsJsonObject().getAsJsonArray("Pos");
