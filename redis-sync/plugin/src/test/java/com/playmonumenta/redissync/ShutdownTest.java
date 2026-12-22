@@ -24,7 +24,7 @@ public class ShutdownTest {
 
 		harness.pauseRedisWrites(1000);
 		harness.disconnect(player);
-		assertTrue(PlayerSessions.hasPendingSaves(player), "the final save is still in flight");
+		assertTrue(PlayerSessions.hasPendingWrites(player), "the final save is still in flight");
 		harness.disablePlugin();
 
 		assertEquals(9, harness.savedProgress(player));

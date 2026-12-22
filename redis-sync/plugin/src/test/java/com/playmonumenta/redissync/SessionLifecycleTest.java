@@ -96,7 +96,7 @@ public class SessionLifecycleTest {
 		TestPlayer player = harness.join("Tester");
 		harness.pauseRedisWrites(1000);
 		harness.disconnect(player);
-		assertTrue(PlayerSessions.hasPendingSaves(player), "the final save is still committing");
+		assertTrue(PlayerSessions.hasPendingWrites(player), "the final save is still committing");
 
 		harness.getAdapter().savePlayer(player);
 		harness.awaitSaved(player);
@@ -161,7 +161,7 @@ public class SessionLifecycleTest {
 	 */
 	@Test
 	void abandonedLoginIsNotPickedUpByALaterFakePlayer(RedisSyncTestHarness harness) throws Exception {
-		PlayerSessions.setExpectedLoginTimeoutMillis(50);
+		PlayerSessions.setPendingLoginTimeoutMillis(50);
 		assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.preLogin(harness.newPlayer("Tester")));
 		Thread.sleep(100);
 

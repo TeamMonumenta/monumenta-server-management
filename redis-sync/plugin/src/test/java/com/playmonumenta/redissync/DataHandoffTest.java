@@ -51,7 +51,7 @@ public class DataHandoffTest {
 		awaitReconnectAsked(harness, first);
 		harness.pauseRedisWrites(1000);
 		harness.disconnect(first);
-		assertTrue(PlayerSessions.hasPendingSaves(first), "the final save and the stash are still being written");
+		assertTrue(PlayerSessions.hasPendingWrites(first), "the final save and the stash are still being written");
 
 		assertEquals(20, harness.progress(harness.join("Tester")));
 	}

@@ -20,30 +20,22 @@ import com.playmonumenta.redissync.event.PlayerSaveEvent;
 import com.playmonumenta.redissync.event.UpdateAvailableContentIdsEvent;
 import com.playmonumenta.redissync.utils.MMLog;
 import com.playmonumenta.redissync.utils.ScoreboardUtils;
-import io.lettuce.core.RedisFuture;
 import io.lettuce.core.output.KeyValueStreamingChannel;
 import io.papermc.paper.event.server.ServerResourcesReloadedEvent;
+import java.io.File;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.Base64;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CancellationException;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
@@ -56,7 +48,6 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerLoginEvent;
 import org.bukkit.plugin.Plugin;
-import org.jetbrains.annotations.Nullable;
 
 public class DataEventListener implements Listener {
 	private static class PlayerUuidToNameStreamingChannel implements KeyValueStreamingChannel<String, String> {
@@ -93,17 +84,6 @@ public class DataEventListener implements Listener {
 	private final VersionAdapter mAdapter;
 	private final PlayerSessions mSessions;
 	private Set<String> mAvailableContentIds = Set.of();
-
-	/*
-	 * Stats loaded for a login, until its session takes them at the advancement load. The server
-	 * loads stats while constructing the player, just before advancements, but the stats event
-	 * carries only a UUID, so they cannot go to the session directly.
-	 */
-	private final Map<UUID, LoadedStats> mLoadedStats = new ConcurrentHashMap<>();
-
-	/* Stats a login loaded, or null stats if loading them failed */
-	private record LoadedStats(@Nullable PlayerStats mStats) {
-	}
 
 	protected DataEventListener(Plugin plugin, VersionAdapter adapter, PlayerSessions sessions) {
 		mPlugin = plugin;
@@ -155,61 +135,25 @@ public class DataEventListener implements Listener {
 		}
 	}
 
+	/* Fires as the server constructs a player, and again for every player in a datapack reload, just after saving their advancements */
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
 	public void playerAdvancementDataLoadEvent(PlayerAdvancementDataLoadEvent event) {
 		Player player = event.getPlayer();
 		String playerName = player.getName();
-		/* Even with saving disabled, the session is what caches content and plugin data while online */
 		PlayerSession session = mSessions.sessionForLoad(player);
-
-		if (BukkitConfigAPI.getSavingDisabled()) {
+		if (session == null || BukkitConfigAPI.getSavingDisabled()) {
 			return;
 		}
-
-		/* Always remove, so nothing stale is left behind; a datapack reload's advancement load has none */
-		LoadedStats loadedStats = mLoadedStats.remove(player.getUniqueId());
 		if (!session.isLive()) {
 			MMLog.warning("Skipping advancements load for player=" + playerName + " because their session is " + session.getState());
 			return;
 		}
-		if (session.getStats() == null && mSessions.isKept(session) && session.getState() == PlayerSession.State.LOADING) {
-			if (loadedStats == null) {
-				mSessions.abortLoad(session, "no stats load came before the advancements load");
-				return;
-			}
-			PlayerStats stats = loadedStats.mStats();
-			if (stats == null) {
-				mSessions.abortLoad(session, "stats failed to load");
-				return;
-			}
-			session.setStats(stats);
-		}
-
-		long startTime = System.currentTimeMillis();
-		MMLog.trace("Started loading advancements data for player=" + playerName);
-
-		/* Over the connection saves use, so a datapack reload's re-load comes after the advancements save just before it */
-		RedisFuture<byte[]> advanceFuture;
-		try (RedisAPI.BorrowedCommands<String, byte[]> conn = RedisAPI.borrowStringBytes()) {
-			advanceFuture = conn.lindex(MonumentaRedisSyncAPI.getRedisAdvancementsPath(player), 0);
-		}
-
-		try {
-			/* Advancements */
-			final byte[] advanceBytes = advanceFuture.get(MonumentaRedisSyncAPI.TIMEOUT_SECONDS, TimeUnit.SECONDS);
-			final String advanceData = advanceBytes == null ? null : new String(advanceBytes, StandardCharsets.UTF_8);
-			MMLog.debug(() -> "Advancements data loaded for player=" + playerName);
-			MMLog.trace(() -> "Advancements data:" + advanceData);
-			if (advanceData != null) {
-				event.setJsonData(advanceData);
-			} else {
-				MMLog.warning("No advancements data for player '" + playerName + "' - if they are not new, this is a serious error!");
-			}
-
-			MMLog.trace(() -> "Processing PlayerAdvancementDataLoadEvent took " + (System.currentTimeMillis() - startTime) + " milliseconds on main thread");
-		} catch (CancellationException | InterruptedException | ExecutionException | TimeoutException ex) {
-			MMLog.severe("!!! Failed to load player advancements data !!!", ex);
-			mSessions.abortLoad(session, "advancements failed to load");
+		String advancements = session.getAdvancements();
+		MMLog.trace(() -> "Advancements data for player=" + playerName + ": " + advancements);
+		if (advancements != null) {
+			event.setJsonData(advancements);
+		} else {
+			MMLog.warning("No advancements data for player '" + playerName + "' - if they are not new, this is a serious error!");
 		}
 	}
 
@@ -245,7 +189,7 @@ public class DataEventListener implements Listener {
 		 * scores, etc, and every index into the history after it would pair the wrong entries. So it
 		 * pushes once, and replaces that entry until a full save's advancements take its place.
 		 */
-		boolean replaceHead = session.beginAdvancementsSave();
+		boolean replaceHead = session.beginAdvancementsSave(advJsonData);
 		SessionLease.FencedWrite write = new SessionLease.FencedWrite();
 		if (statsMissed) {
 			write.pushHeadAgain(MonumentaRedisSyncAPI.getRedisStatsPath(player));
@@ -255,24 +199,7 @@ public class DataEventListener implements Listener {
 		} else {
 			write.push(advPath, advJsonData);
 		}
-		fencedSave(session, write, "Advancements saving for player=" + playerName + " failed");
-	}
-
-	/* Writes a save if the session still holds the lease; one that has lost it is kicked. One connection, so saves commit in order */
-	private void fencedSave(PlayerSession session, SessionLease.FencedWrite write, String failureMessage) {
-		String token = session.getLeaseToken();
-		UUID uuid = session.getPlayer().getUniqueId();
-		if (token == null) {
-			MMLog.severe(failureMessage + ": the session holds no lease");
-			return;
-		}
-		CompletableFuture<Long> save = SessionLease.fencedWrite(uuid, token, write);
-		session.trackSave(save, () -> failureMessage);
-		save.whenComplete((ignored, ex) -> {
-			if (SessionLease.isLeaseLost(ex)) {
-				PlayerSessions.runOnMainThread(() -> mSessions.leaseLost(uuid, token));
-			}
-		});
+		session.write(write, "Advancements saving for player=" + playerName + " failed");
 	}
 
 	/*
@@ -285,56 +212,19 @@ public class DataEventListener implements Listener {
 		if (BukkitConfigAPI.getSavingDisabled()) {
 			return;
 		}
-
 		/* No Player exists yet during login, so the event carries only a UUID */
 		UUID playerId = event.getPlayerId();
-		if (!mSessions.isLoginExpected(playerId)) {
+		LoginData loginData = mSessions.loginDataForStats(playerId);
+		if (loginData == null) {
 			return;
 		}
-		String playerName = Objects.requireNonNullElse(MonumentaRedisSyncAPI.cachedUuidToName(playerId), playerId.toString());
-		mLoadedStats.remove(playerId);
-
-		long startTime = System.currentTimeMillis();
-		MMLog.trace("Started loading stats data for player=" + playerName);
-
-		/* Over the connection saves use, so a read just after a save sees it */
-		RedisFuture<byte[]> statsFuture;
-		try (RedisAPI.BorrowedCommands<String, byte[]> conn = RedisAPI.borrowStringBytes()) {
-			statsFuture = conn.lindex(MonumentaRedisSyncAPI.getRedisStatsPath(playerId), 0);
-		}
-
-		String statsData;
-		try {
-			byte[] statsBytes = statsFuture.get(MonumentaRedisSyncAPI.TIMEOUT_SECONDS, TimeUnit.SECONDS);
-			statsData = statsBytes == null ? null : new String(statsBytes, StandardCharsets.UTF_8);
-		} catch (CancellationException | InterruptedException | ExecutionException | TimeoutException ex) {
-			MMLog.severe("!!! Failed to load player stats data for player=" + playerName + " !!!", ex);
-			/* The session fails as it starts, so the server's fallback stats are never saved */
-			mLoadedStats.put(playerId, new LoadedStats(null));
-			return;
-		}
-		MMLog.debug(() -> "Stats data loaded for player=" + playerName);
-		MMLog.trace(() -> "Stats data:" + statsData);
-
-		@Nullable PlayerStats stats = new PlayerStats();
-		if (statsData == null) {
-			MMLog.warning("No stats data in redis for player '" + playerName + "', so the server loads its own stats file if it has one. "
-				+ "Expected for new players, and once per player when stats are first kept in redis");
+		String serverStats = loginData.serverStats();
+		if (serverStats != null) {
+			event.setJsonData(serverStats);
 		} else {
-			try {
-				JsonObject root = JsonParser.parseString(statsData).getAsJsonObject();
-				stats = PlayerStats.load(root);
-				event.setJsonData(root.toString());
-			} catch (RuntimeException ex) {
-				/* The 64-bit values are nowhere else, so the login fails rather than start from none and save that over them */
-				MMLog.severe("!!! Failed to parse stats data for player '" + playerName + "' !!!", ex);
-				event.setJsonData(statsData);
-				stats = null;
-			}
+			MMLog.warning("No stats data in redis for uuid=" + playerId + ", so the server loads its own stats file if it has one. "
+				+ "Expected for new players, and once per player when stats are first kept in redis");
 		}
-		mLoadedStats.put(playerId, new LoadedStats(stats));
-
-		MMLog.trace(() -> "Processing ServerStatsDataLoadEvent took " + (System.currentTimeMillis() - startTime) + " milliseconds on main thread");
 	}
 
 	/*
@@ -373,9 +263,6 @@ public class DataEventListener implements Listener {
 		SessionLease.FencedWrite write = new SessionLease.FencedWrite();
 		PlayerStats stats = session.getStats();
 		try {
-			if (stats == null) {
-				throw new IllegalStateException("no stats were loaded");
-			}
 			JsonObject root = JsonParser.parseString(event.getJsonData()).getAsJsonObject();
 			stats.save(root);
 			write.push(statsPath, root.toString());
@@ -388,7 +275,7 @@ public class DataEventListener implements Listener {
 			MMLog.severe("Failed to process stats data for player=" + playerName + ", so their newest saved stats are kept", ex);
 			write.pushHeadAgain(statsPath);
 		}
-		fencedSave(session, write, "Stats saving for player=" + playerName + " failed");
+		session.write(write, "Stats saving for player=" + playerName + " failed");
 	}
 
 	private interface Callable {
@@ -422,11 +309,9 @@ public class DataEventListener implements Listener {
 		String playerName = player.getName();
 		/* Even with saving disabled, the session is what caches content and plugin data while online */
 		PlayerSession session = mSessions.sessionForLoad(player);
-
-		if (BukkitConfigAPI.getSavingDisabled()) {
+		if (session == null || BukkitConfigAPI.getSavingDisabled()) {
 			return;
 		}
-
 		if (!session.isLive()) {
 			MMLog.warning("Skipping playerdata load for player=" + playerName + " because their session is " + session.getState());
 			return;
@@ -435,25 +320,21 @@ public class DataEventListener implements Listener {
 		long startTime = System.currentTimeMillis();
 		MMLog.debug("Loading playerdata for player=" + playerName + " session=" + session);
 
-		//TODO: Rework to using something like MonumentaRedisSyncAPI.transformPlayerData()
-		RedisFuture<byte[]> dataFuture;
-		try (RedisAPI.BorrowedCommands<String, byte[]> byteConn = RedisAPI.borrowStringBytes()) {
-			dataFuture = byteConn.lindex(MonumentaRedisSyncAPI.getRedisDataPath(player), 0);
+		/* The server loads playerdata once per connection, so the login's data is no longer needed after it */
+		LoginData loginData = session.getLoginData();
+		session.dropLoginData();
+		if (loginData == null) {
+			/*
+			 * Another plugin called Player#loadData. The player keeps what they have. With no data from
+			 * here the server would read its own file for them, which may be years old, so it is given none.
+			 */
+			MMLog.warning("Ignoring a second playerdata load for player=" + playerName, new IllegalStateException("Second playerdata load"));
+			event.setPath(new File(event.getPath().getPath() + ".ignored"));
+			return;
 		}
-		RedisFuture<String> contentFuture;
-		RedisFuture<String> pluginDataFuture;
-		RedisFuture<String> scoreFuture;
-		RedisFuture<Map<String, String>> shardDataFuture;
-		try (RedisAPI.BorrowedCommands<String, String> commands = RedisAPI.borrow()) {
-			contentFuture = commands.lindex(MonumentaRedisSyncAPI.getRedisContentPath(player), 0);
-			pluginDataFuture = commands.lindex(MonumentaRedisSyncAPI.getRedisPluginDataPath(player), 0);
-			scoreFuture = commands.lindex(MonumentaRedisSyncAPI.getRedisScoresPath(player), 0);
-			shardDataFuture = commands.hgetall(MonumentaRedisSyncAPI.getRedisPerShardDataPath(player));
-		}
-
 		try {
 			/* Load the primary shared NBT data */
-			byte[] data = dataFuture.get(MonumentaRedisSyncAPI.TIMEOUT_SECONDS, TimeUnit.SECONDS);
+			byte[] data = loginData.data();
 			if (data == null) {
 				/* A new player, whose other data is empty too: the session keeps its empty defaults */
 				MMLog.warning("No data for player '" + playerName + "' - if they are not new, this is a serious error!");
@@ -463,7 +344,7 @@ public class DataEventListener implements Listener {
 			MMLog.trace(() -> "Player data: " + b64encode(data));
 
 			/* Load content data */
-			String contentData = contentFuture.get(MonumentaRedisSyncAPI.TIMEOUT_SECONDS, TimeUnit.SECONDS);
+			String contentData = loginData.content();
 			if (contentData == null) {
 				MMLog.info("Player '" + player.getName() + "' has no content data");
 				session.setContentData(new ContentData(""));
@@ -485,7 +366,7 @@ public class DataEventListener implements Listener {
 			}
 
 			/* Load plugin data */
-			String pluginData = pluginDataFuture.get(MonumentaRedisSyncAPI.TIMEOUT_SECONDS, TimeUnit.SECONDS);
+			String pluginData = loginData.plugins();
 			if (pluginData == null) {
 				MMLog.info("Player '" + playerName + "' has no plugin data");
 			} else {
@@ -495,7 +376,7 @@ public class DataEventListener implements Listener {
 			}
 
 			/* Load scoreboards */
-			final String scoreData = scoreFuture.get(MonumentaRedisSyncAPI.TIMEOUT_SECONDS, TimeUnit.SECONDS);
+			final String scoreData = loginData.scores();
 			MMLog.debug("Scoreboard data loaded for player=" + playerName);
 			mAdapter.resetPlayerScores(playerName, Bukkit.getScoreboardManager().getMainScoreboard());
 			MMLog.trace(() -> "Score data:" + scoreData);
@@ -511,18 +392,15 @@ public class DataEventListener implements Listener {
 			}
 
 			/* Get all the shard data for all shards and worlds */
-			Map<String, String> shardData = shardDataFuture.get(MonumentaRedisSyncAPI.TIMEOUT_SECONDS, TimeUnit.SECONDS);
+			Map<String, String> shardData = session.getShardData();
 			/* Look up in the shard data first the "overall" part - which world this player was on last time they were on this shard */
 			World playerWorld = null; // If null at the end of this block, will use default world
 			String lastSavedWorldName = null; // The saved world name from shard data. Might be different from the playerWorld if save data indicated one world, but it is not loaded so fell back to the default
-			if (shardData == null) {
-				session.setShardData(new HashMap<>());
+			if (shardData.isEmpty()) {
 
 				/* This is not an error - this will happen whenever a player first joins the game */
 				MMLog.info("Player '" + playerName + "' has never been to any shard before");
 			} else {
-				session.setShardData(shardData);
-
 				MMLog.debug("Shard data loaded for player=" + playerName);
 				MMLog.trace(() -> "Shard data: " + mGson.toJson(shardData));
 
@@ -565,7 +443,7 @@ public class DataEventListener implements Listener {
 			MMLog.trace("After PlayerJoinSetWorldEvent for player '" + playerName + "' got world={" + playerWorld.getUID() + ": " + playerWorld.getName() + "}");
 
 			final JsonObject worldShardDataJson;
-			if (shardData == null || shardData.isEmpty()) {
+			if (shardData.isEmpty()) {
 				MMLog.trace("No shard data for player '" + playerName + "'");
 				worldShardDataJson = new JsonObject();
 			} else {
@@ -623,12 +501,12 @@ public class DataEventListener implements Listener {
 			try {
 				Files.createDirectories(rootPath);
 				trySave(rootPath, "error.txt", dest -> Files.writeString(dest, exceptionToString(ex)));
-				trySave(rootPath, "data.nbt", dest -> Files.write(dest, dataFuture.get()));
-				trySave(rootPath, "plugin_data.json", dest -> Files.writeString(dest, pluginDataFuture.get()));
-				trySave(rootPath, "score.json", dest -> Files.writeString(dest, scoreFuture.get()));
+				trySave(rootPath, "data.nbt", dest -> Files.write(dest, Objects.requireNonNull(loginData.data())));
+				trySave(rootPath, "plugin_data.json", dest -> Files.writeString(dest, Objects.requireNonNull(loginData.plugins())));
+				trySave(rootPath, "score.json", dest -> Files.writeString(dest, Objects.requireNonNull(loginData.scores())));
 				trySave(rootPath, "shard", dest -> {
 					Files.createDirectories(dest);
-					for (final var ent : shardDataFuture.get().entrySet()) {
+					for (final var ent : loginData.shardData().entrySet()) {
 						Files.writeString(dest.resolve(ent.getKey() + ".json"), ent.getValue());
 					}
 				});
@@ -725,7 +603,7 @@ public class DataEventListener implements Listener {
 			}
 			/* Marked once nothing can stop the push, and before the write runs: the stats and advancements saves that follow rely on it */
 			session.beginPlayerdataSave();
-			fencedSave(session, write
+			session.write(write
 				.hset(shardDataPath, BukkitConfigAPI.getShardName(), overallShardDataStr)
 				.push(histPath, history)
 				.push(contentPath, contentData)

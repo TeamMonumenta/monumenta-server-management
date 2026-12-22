@@ -115,10 +115,9 @@ import org.junit.jupiter.api.extension.ParameterResolver;
  * </ul>
  *
  * <h2>Progress</h2>
- * A player's data is stored in four places, written over two redis connections that are not
- * ordered against each other: playerdata (bytes), and scores, stats and advancements (strings).
- * {@link #setProgress} sets one number in all four, and {@link #progress} reads it back, failing
- * if they disagree, so a test that checks progress after a login checks both connections.
+ * A player's data is stored in four places, written by three scripts in a full
+ * save: playerdata with scores, then stats, then advancements. {@link #setProgress} sets one number
+ * in all four, and {@link #progress} reads it back, failing if they disagree.
  *
  * <h2>Stats</h2>
  * The server holds stats as ints in its stats counter, which {@link TestVersionAdapter#getLiveStats}
@@ -129,7 +128,7 @@ import org.junit.jupiter.api.extension.ParameterResolver;
 public final class RedisSyncTestHarness implements AutoCloseable {
 	/** Long enough to cover a local redis round trip, short enough to fail fast. */
 	private static final long AWAIT_TIMEOUT_MS = 15_000;
-	private static final File UNUSED_PATH = new File("unused-in-tests");
+	public static final File UNUSED_PATH = new File("unused-in-tests");
 	private static final String PROGRESS_OBJECTIVE = "Progress";
 	public static final String CUSTOM_STATS = "minecraft:custom";
 	public static final String PROGRESS_STAT = "test:progress";
@@ -816,6 +815,15 @@ public final class RedisSyncTestHarness implements AutoCloseable {
 	 * plugin's commands: a read sees exactly what redis has committed.
 	 */
 
+	/** The holder of the player's session lease, or null; unchecked, for awaitWithTicks */
+	public @Nullable String leaseHolder(UUID uuid) {
+		try {
+			return redisGet(SessionLease.key(uuid));
+		} catch (Exception ex) {
+			throw new IllegalStateException(ex);
+		}
+	}
+
 	public @Nullable String redisGet(String key) throws Exception {
 		return mControlConnection.async().get(key).get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
 	}
@@ -849,6 +857,10 @@ public final class RedisSyncTestHarness implements AutoCloseable {
 		return mControlConnection.async().hget(path, field).get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
 	}
 
+	public void redisHashSet(String path, String field, String value) throws Exception {
+		mControlConnection.async().hset(path, field, value).get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+	}
+
 	public void redisSetListEntry(String path, int index, String value) throws Exception {
 		mControlConnection.async().lset(path, index, value).get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
 	}
@@ -869,10 +881,11 @@ public final class RedisSyncTestHarness implements AutoCloseable {
 	/* ******************* Server events ******************* */
 
 	/**
-	 * Replaces the plugin's listeners with fresh ones, as a plugin reload (PlugMan, /reload) would,
-	 * with any players still online.
+	 * Disables the plugin and replaces its listeners with fresh ones, as a plugin reload (PlugMan,
+	 * /reload) would, with any players still online.
 	 */
 	public void reloadPlugin() {
+		PlayerSessions.onDisable();
 		HandlerList.unregisterAll(mPlugin);
 		MonumentaRedisSync.registerPlayerDataListeners(mPlugin, mAdapter);
 	}

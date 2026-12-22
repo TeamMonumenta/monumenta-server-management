@@ -3,10 +3,12 @@ package com.playmonumenta.redissync;
 import com.google.gson.JsonObject;
 import com.playmonumenta.redissync.MonumentaRedisSyncAPI.RedisPlayerData;
 import com.playmonumenta.redissync.RedisSyncTestHarness.TestPlayer;
+import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
-import org.jetbrains.annotations.Nullable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 
@@ -14,6 +16,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -28,12 +32,44 @@ public class SessionLeaseTest {
 	@Test
 	void loginTakesTheLeaseAndLeavingReleasesIt(RedisSyncTestHarness harness) throws Exception {
 		TestPlayer player = harness.join("Tester");
-		String holder = lease(harness, player.getUniqueId());
+		String holder = harness.leaseHolder(player.getUniqueId());
 		assertNotNull(holder);
 		assertTrue(holder.startsWith("test_shard:"), holder);
 
 		harness.disconnect(player);
-		harness.awaitWithTicks("lease released", () -> lease(harness, player.getUniqueId()) == null);
+		harness.awaitWithTicks("lease released", () -> harness.leaseHolder(player.getUniqueId()) == null);
+	}
+
+	/** The release is sent with the final save, without waiting for it to be acknowledged, and redis runs it after the save */
+	@Test
+	void leaseIsReleasedRightBehindTheFinalSave(RedisSyncTestHarness harness) throws Exception {
+		TestPlayer player = harness.join("Tester");
+		PlayerSession session = Objects.requireNonNull(PlayerSessions.currentSession(player));
+		harness.setProgress(player, 7);
+		harness.pauseRedisWrites(1000);
+		harness.disconnect(player);
+		assertTrue(session.isReleased(), "the release is sent");
+		assertTrue(PlayerSessions.hasPendingWrites(player), "while the final save is still held up");
+		assertNotNull(harness.leaseHolder(player.getUniqueId()), "and the lease is held until redis runs it");
+
+		harness.awaitWithTicks("lease released", () -> harness.leaseHolder(player.getUniqueId()) == null);
+		assertEquals(7, harness.savedProgress(player), "the final save committed before the release");
+	}
+
+	/** Nothing the session writes once it has sent its release goes through, as it could take the lease again */
+	@Test
+	void noWriteAfterTheRelease(RedisSyncTestHarness harness) throws Exception {
+		TestPlayer player = harness.join("Tester");
+		PlayerSession session = Objects.requireNonNull(PlayerSessions.currentSession(player));
+		harness.disconnect(player);
+		harness.awaitWithTicks("lease released", () -> harness.leaseHolder(player.getUniqueId()) == null);
+
+		String path = MonumentaRedisSyncAPI.getRedisPerShardDataPath(player);
+		CompletableFuture<Long> write = session.write(new SessionLease.FencedWrite().hset(path, "late", "write"), "late write");
+		assertThrows(ExecutionException.class, write::get);
+		harness.awaitPluginCommandsExecuted();
+		assertNull(harness.leaseHolder(player.getUniqueId()));
+		assertNull(harness.redisHashGet(path, "late"));
 	}
 
 	/** A login waits for the previous holder (another shard still saving the player) to release it */
@@ -61,7 +97,7 @@ public class SessionLeaseTest {
 		TestPlayer player = harness.newPlayer("Tester");
 		harness.redisSet(SessionLease.key(player.getUniqueId()), ELSEWHERE, 60_000);
 		assertNotEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.preLogin(player));
-		assertEquals(ELSEWHERE, lease(harness, player.getUniqueId()), "the holder keeps it");
+		assertEquals(ELSEWHERE, harness.leaseHolder(player.getUniqueId()), "the holder keeps it");
 	}
 
 	/** A login refused by another plugin after taking the lease gives it back */
@@ -70,7 +106,7 @@ public class SessionLeaseTest {
 		harness.onEvent(AsyncPlayerPreLoginEvent.class, EventPriority.HIGHEST, event -> event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_BANNED, net.kyori.adventure.text.Component.text("no")));
 		TestPlayer player = harness.newPlayer("Tester");
 		assertNotEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.preLogin(player));
-		harness.awaitWithTicks("lease released", () -> lease(harness, player.getUniqueId()) == null);
+		harness.awaitWithTicks("lease released", () -> harness.leaseHolder(player.getUniqueId()) == null);
 	}
 
 	/** A session whose lease another session holds writes nothing, and is kicked */
@@ -86,20 +122,20 @@ public class SessionLeaseTest {
 		MonumentaRedisSyncAPI.savePlayer(player);
 		harness.awaitWithTicks("kicked", () -> !player.isPlaced());
 		assertEquals(5, harness.savedProgress(player), "the fenced save wrote nothing");
-		assertEquals(ELSEWHERE, lease(harness, player.getUniqueId()));
+		assertEquals(ELSEWHERE, harness.leaseHolder(player.getUniqueId()));
 	}
 
 	/** A lease that went missing (expired while the shard was slow, say) is taken again by its session's next save */
 	@Test
 	void saveRetakesAMissingLease(RedisSyncTestHarness harness) throws Exception {
 		TestPlayer player = harness.join("Tester");
-		String token = lease(harness, player.getUniqueId());
+		String token = harness.leaseHolder(player.getUniqueId());
 		harness.redisDelete(SessionLease.key(player.getUniqueId()));
 		harness.setProgress(player, 7);
 		MonumentaRedisSyncAPI.savePlayer(player);
 		harness.awaitSaved(player);
 		assertEquals(7, harness.savedProgress(player));
-		assertEquals(token, lease(harness, player.getUniqueId()));
+		assertEquals(token, harness.leaseHolder(player.getUniqueId()));
 	}
 
 	/** A session that lost its lease while hung, after which another session took and released it, must not write its older data */
@@ -116,7 +152,7 @@ public class SessionLeaseTest {
 		MonumentaRedisSyncAPI.savePlayer(player);
 		harness.awaitWithTicks("kicked", () -> !player.isPlaced());
 		assertEquals(5, harness.savedProgress(player), "the stale save wrote nothing");
-		assertEquals(null, lease(harness, player.getUniqueId()), "and did not take the lease");
+		assertEquals(null, harness.leaseHolder(player.getUniqueId()), "and did not take the lease");
 	}
 
 	@Test
@@ -126,14 +162,14 @@ public class SessionLeaseTest {
 		harness.redisSet(SessionLease.writerKey(player.getUniqueId()), ELSEWHERE, 60_000);
 		harness.tick((int) SessionLease.HEARTBEAT_TICKS);
 		harness.awaitWithTicks("kicked", () -> !player.isPlaced());
-		assertEquals(null, lease(harness, player.getUniqueId()));
+		assertEquals(null, harness.leaseHolder(player.getUniqueId()));
 	}
 
 	@Test
 	void heartbeatRenewsTheLease(RedisSyncTestHarness harness) throws Exception {
 		TestPlayer player = harness.join("Tester");
 		String key = SessionLease.key(player.getUniqueId());
-		String token = lease(harness, player.getUniqueId());
+		String token = harness.leaseHolder(player.getUniqueId());
 		harness.redisSet(key, String.valueOf(token), 5_000);
 		harness.tick((int) SessionLease.HEARTBEAT_TICKS);
 		harness.awaitWithTicks("lease renewed", () -> pttl(harness, key) > 60_000);
@@ -142,10 +178,10 @@ public class SessionLeaseTest {
 	@Test
 	void heartbeatRetakesAMissingLease(RedisSyncTestHarness harness) throws Exception {
 		TestPlayer player = harness.join("Tester");
-		String token = lease(harness, player.getUniqueId());
+		String token = harness.leaseHolder(player.getUniqueId());
 		harness.redisDelete(SessionLease.key(player.getUniqueId()));
 		harness.tick((int) SessionLease.HEARTBEAT_TICKS);
-		harness.awaitWithTicks("lease taken again", () -> String.valueOf(token).equals(lease(harness, player.getUniqueId())));
+		harness.awaitWithTicks("lease taken again", () -> String.valueOf(token).equals(harness.leaseHolder(player.getUniqueId())));
 	}
 
 	@Test
@@ -154,7 +190,7 @@ public class SessionLeaseTest {
 		harness.redisSet(SessionLease.key(player.getUniqueId()), ELSEWHERE, 60_000);
 		harness.tick((int) SessionLease.HEARTBEAT_TICKS);
 		harness.awaitWithTicks("kicked", () -> !player.isPlaced());
-		assertEquals(ELSEWHERE, lease(harness, player.getUniqueId()));
+		assertEquals(ELSEWHERE, harness.leaseHolder(player.getUniqueId()));
 	}
 
 	/** An offline edit of a player who holds a lease (is online on some shard) is refused */
@@ -178,12 +214,14 @@ public class SessionLeaseTest {
 		assertEquals(null, harness.redisGet(key));
 	}
 
-	private static @Nullable String lease(RedisSyncTestHarness harness, UUID uuid) {
-		try {
-			return harness.redisGet(SessionLease.key(uuid));
-		} catch (Exception ex) {
-			throw new IllegalStateException(ex);
-		}
+	/** A login let through pre-login that has not loaded when the shard stops can go elsewhere at once */
+	@Test
+	void shutdownReleasesAPendingLoginsLease(RedisSyncTestHarness harness) throws Exception {
+		TestPlayer player = harness.newPlayer("Tester");
+		assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.preLogin(player));
+		assertNotNull(harness.leaseHolder(player.getUniqueId()));
+		harness.disablePlugin();
+		assertEquals(null, harness.leaseHolder(player.getUniqueId()));
 	}
 
 	private static long pttl(RedisSyncTestHarness harness, String key) {

@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * A failed load fails closed: the player is not let play with whatever partial state they ended
@@ -53,8 +54,8 @@ public class LoadFailureTest {
 	}
 
 	/**
-	 * Stats load while the player is constructed, before advancements, so a failure there refuses
-	 * the login too. Otherwise the server's fallback stats would overwrite the ones in redis.
+	 * Stats are read at pre-login with the rest of the login's data, so a failure to read them
+	 * refuses the login. Otherwise the server's fallback stats would overwrite the ones in redis.
 	 */
 	@Test
 	void statsThatFailToLoadRefuseTheLogin(RedisSyncTestHarness harness) throws Exception {
@@ -88,25 +89,24 @@ public class LoadFailureTest {
 	}
 
 	/**
-	 * A datapack reload reloads the advancements of every player online. If that fails, the player
-	 * is left with none in memory, which must not be saved over the ones in redis.
+	 * A datapack reload saves each player's advancements, then loads them again from what it saved,
+	 * kept on the session. If that save fails, the player still gets back what they had, rather
+	 * than older advancements from redis.
 	 */
 	@Test
-	void advancementsThatFailToReloadAreNotSavedOver(RedisSyncTestHarness harness) throws Exception {
+	void reloadKeepsAdvancementsWhoseSaveFailed(RedisSyncTestHarness harness) throws Exception {
 		TestPlayer player = harness.join("Tester");
 		harness.setProgress(player, 9);
 		MonumentaRedisSyncAPI.savePlayer(player);
 		harness.awaitSaved(player);
 		String advancementsPath = MonumentaRedisSyncAPI.getRedisAdvancementsPath(player);
-		harness.redisRename(advancementsPath, advancementsPath + ".good");
 		harness.redisBreakKey(advancementsPath);
 
+		harness.setProgress(player, 10);
 		harness.reloadDatapacks();
-		harness.awaitWithTicks("player kicked", () -> !player.isPlaced());
 		harness.awaitPluginCommandsExecuted();
-		assertEquals(1, harness.redisListLength(MonumentaRedisSyncAPI.getRedisDataPath(player)), "nothing saved after the failed reload");
 
-		harness.redisRename(advancementsPath + ".good", advancementsPath);
-		assertEquals(9, harness.progress(harness.join("Tester")));
+		assertTrue(player.isPlaced(), "still playing");
+		assertEquals(10, harness.progressExceptStats(player));
 	}
 }

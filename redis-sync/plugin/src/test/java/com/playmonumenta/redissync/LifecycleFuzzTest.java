@@ -130,26 +130,19 @@ public class LifecycleFuzzTest {
 				mHarness.tick();
 				mHarness.closeUnplacedConnection(dropped);
 			} else if (roll < 80) {
-				log("two logins at once, the second dropping while the first configures");
-				TestPlayer first = mHarness.newPlayer("Tester");
-				TestPlayer second = mHarness.newPlayer("Tester");
-				check(mHarness.preLogin(first) == AsyncPlayerPreLoginEvent.Result.ALLOWED, "first pre-login allowed");
-				/* The first holds the session lease, so the second never gets past pre-login, and leaves no trace */
-				check(mHarness.preLogin(second) != AsyncPlayerPreLoginEvent.Result.ALLOWED, "second pre-login refused");
-				check(mHarness.verifyLogin(first), "first login allowed");
-				mHarness.tick();
-				mHarness.placePlayer(first);
-				mHarness.tick(2);
-				check(first.isPlaced(), "first connection plays");
-				joined(first);
+				log("login dropped before it loads, and straight back");
+				check(mHarness.preLogin(mHarness.newPlayer("Tester")) == AsyncPlayerPreLoginEvent.Result.ALLOWED, "pre-login allowed");
+				login();
 			} else if (roll < 88) {
 				log("two logins at once");
 				TestPlayer first = mHarness.newPlayer("Tester");
 				TestPlayer second = mHarness.newPlayer("Tester");
 				check(mHarness.preLogin(first) == AsyncPlayerPreLoginEvent.Result.ALLOWED, "first pre-login allowed");
-				check(mHarness.preLogin(second) != AsyncPlayerPreLoginEvent.Result.ALLOWED, "second pre-login refused: the first holds the lease");
-				check(mHarness.completeLogin(first) == AsyncPlayerPreLoginEvent.Result.ALLOWED, "first login completes");
-				mHarness.tick();
+				check(mHarness.preLogin(second) == AsyncPlayerPreLoginEvent.Result.ALLOWED, "second pre-login allowed");
+				check(mHarness.completeLogin(first) == AsyncPlayerPreLoginEvent.Result.ALLOWED, "the first to load completes");
+				check(mHarness.completeLogin(second) != AsyncPlayerPreLoginEvent.Result.ALLOWED, "the second to load is refused");
+				/* Its connection closes on the next tick */
+				mHarness.tick(2);
 				check(first.isPlaced(), "first connection still in the game");
 				joined(first);
 			} else {

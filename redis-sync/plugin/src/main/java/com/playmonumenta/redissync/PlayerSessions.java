@@ -39,10 +39,11 @@ import org.jetbrains.annotations.Nullable;
  * {@link DataEventListener} does the loading and saving.
  *
  * <p>A login starts at AsyncPlayerPreLoginEvent, which waits for the player's previous session
- * here to finish (its connection closed, and every save it made committed), so the new one
- * loads the newest data. The session starts at the first load event, saves from the tick after
- * PlayerJoinEvent, and ends at PlayerConnectionCloseEvent, which Paper fires after the final save.
- * The ended session stays here until its saves have committed, for a reconnect to wait on.
+ * here to finish (its connection closed, and every write it made committed), then takes the
+ * session lease and reads everything the login loads. The session starts at the first load
+ * event, saves from the tick after PlayerJoinEvent, and ends at PlayerConnectionCloseEvent, which
+ * Paper fires after the final save. The ended session stays here until its writes have
+ * committed, for a reconnect to wait on.
  *
  * <p>The close event carries only a UUID, which is ambiguous only when a second connection for
  * the account gets past pre-login while the first is still here, which Velocity never causes.
@@ -60,26 +61,40 @@ public final class PlayerSessions implements Listener {
 
 	private final Plugin mPlugin;
 	private final VersionAdapter mAdapter;
-	/* Each player's current session; an ended one until its saves have committed */
+	/* Each player's current session; an ended one until its writes have committed */
 	private final ConcurrentMap<UUID, PlayerSession> mSessions = new ConcurrentHashMap<>();
 
 	/*
-	 * Players let through pre-login whose session has not started yet, until when they are expected.
+	 * Logins let through pre-login whose session has not started yet. Guarded by this.
+	 *
 	 * Only these start a session: NPC plugins construct fake players, which fire load events but
-	 * never a connection close, so their session would never end. A login that drops before loading
-	 * leaves no close event either, so the expectation expires rather than letting a later fake
-	 * player with the UUID start a session that never ends. Guarded by this.
+	 * never a connection close, so their session would never end. A login that drops before
+	 * loading leaves no session to close either, so a pending login expires, rather than wait for a
+	 * later fake player with the UUID to start a session that never ends.
 	 */
-	private final Map<UUID, Long> mExpectedLogins = new HashMap<>();
-	/* Session leases taken at pre-login, until the session that loads takes them over. Guarded by this */
-	private final Map<UUID, String> mPendingLeases = new HashMap<>();
-	/* The lease token this thread's pre-login took, from acquireLease to expectLogin (same thread) */
-	private final ThreadLocal<String> mPreLoginToken = new ThreadLocal<>();
-	private long mExpectedLoginTimeoutMillis = 60_000;
-	/* Offline data writes in flight; one and a login for the same player never both go ahead. Claimed under this */
-	private final ConcurrentMap<UUID, CompletableFuture<?>> mOfflineWrites = new ConcurrentHashMap<>();
-	/* Player data writes outside any session (location setters, stashes, offline edits), for shutdown to wait on */
+	private final Map<UUID, PendingLogin> mPendingLogins = new HashMap<>();
+	private long mPendingLoginTimeoutMillis = 60_000;
+	/* Player data writes made outside any session (stashes, offline edits), for shutdown to wait on */
 	private final Set<CompletableFuture<?>> mOtherWrites = ConcurrentHashMap.newKeySet();
+
+	/* Guarded by PlayerSessions */
+	private static final class PendingLogin {
+		/* Which pre-login made it */
+		private final AsyncPlayerPreLoginEvent mEvent;
+		/* Null with saving disabled */
+		private final @Nullable LoginData mData;
+		private final long mExpiresAt;
+		/* The server has been handed the stats, which must happen before the session starts */
+		private boolean mStatsLoaded = false;
+		/* Another session holds the lease */
+		private boolean mLost = false;
+
+		private PendingLogin(AsyncPlayerPreLoginEvent event, @Nullable LoginData data, long expiresAt) {
+			mEvent = event;
+			mData = data;
+			mExpiresAt = expiresAt;
+		}
+	}
 
 	PlayerSessions(Plugin plugin, VersionAdapter adapter) {
 		mPlugin = plugin;
@@ -96,7 +111,6 @@ public final class PlayerSessions implements Listener {
 				for (Player player : Bukkit.getOnlinePlayers()) {
 					if (current(player) == null) {
 						player.kick(LOAD_ERROR_MSG);
-						SessionLease.releaseIfHeldByThisShard(player.getUniqueId());
 					}
 				}
 			});
@@ -130,14 +144,12 @@ public final class PlayerSessions implements Listener {
 	}
 
 	/**
-	 * The session a connection's load event should load into. Paper fires the advancement load
+	 * The session a connection's load event should load into, or null if it must load nothing: a
+	 * fake player, or a connection refused here, which is kicked. Paper fires the advancement load
 	 * first, as the player is constructed, and the playerdata load later, so either may start the
 	 * session; a datapack reload re-fires the advancement load for a player already playing.
-	 *
-	 * <p>Only a connection let through pre-login gets a session that is kept. One that must not load
-	 * gets a failed session, and is kicked.
 	 */
-	PlayerSession sessionForLoad(Player player) {
+	@Nullable PlayerSession sessionForLoad(Player player) {
 		UUID uuid = player.getUniqueId();
 		PlayerSession existing = mSessions.get(uuid);
 		if (existing != null && existing.belongsTo(player)) {
@@ -149,48 +161,65 @@ public final class PlayerSessions implements Listener {
 			return refuse(player, "another connection for this account is already loaded here");
 		}
 
-		Long expectedUntil = expectedLogin(uuid);
-		if (expectedUntil == null) {
-			/* A fake player from an NPC plugin, say. It loads as usual, but its session is not kept, so it is never saved */
-			MMLog.debug(() -> "Not keeping a session for " + player.getName() + " uuid=" + uuid + ", which never went through pre-login");
-			return new PlayerSession(player);
+		PendingLogin login;
+		synchronized (this) {
+			login = pendingLogin(uuid);
+			if (login != null) {
+				mPendingLogins.remove(uuid);
+			}
 		}
-		if (existing != null && existing.hasPendingSaves()) {
+		if (login == null) {
+			/* A fake player from an NPC plugin, say, or a login that never loaded in time */
+			MMLog.debug(() -> "Not loading " + player.getName() + " uuid=" + uuid + ", who has no pending login");
+			return null;
+		}
+		if (existing != null && existing.hasPendingWrites()) {
 			/* Pre-login waits for these, so this is a bug; the previous session stays, for the next login to wait on */
+			releasePendingLease(uuid, login);
 			return refuse(player, "the previous session's saves are still in flight, so loading now would read stale data");
 		}
-		String leaseToken;
-		synchronized (this) {
-			leaseToken = mPendingLeases.remove(uuid);
+		String failure = login.mLost ? "another session took the lease before this login loaded"
+			: login.mData != null && !login.mStatsLoaded ? "the server did not load the stats read for this login" : null;
+		if (failure != null) {
+			releasePendingLease(uuid, login);
+			/* Kept, though failed, so PlayerLoginEvent refuses the connection */
+			PlayerSession failed = new PlayerSession(player, null);
+			mSessions.put(uuid, failed);
+			abortLoad(failed, failure);
+			return failed;
 		}
-		if (leaseToken == null && !BukkitConfigAPI.getSavingDisabled()) {
-			/* Pre-login takes the lease before expecting the login, so this is a bug */
-			return refuse(player, "the login holds no session lease");
-		}
-		PlayerSession session = new PlayerSession(player, leaseToken);
-		/* Stored before the expectation is removed, so an offline write always sees one or the other */
+		PlayerSession session = new PlayerSession(player, login.mData);
 		mSessions.put(uuid, session);
-		synchronized (this) {
-			mExpectedLogins.remove(uuid, expectedUntil);
-		}
 		MMLog.debug(() -> "Started session " + session);
 		return session;
 	}
 
-	/** Whether this is the session kept for its player, which is saved, rather than one that never is */
-	boolean isKept(PlayerSession session) {
-		return mSessions.get(session.getPlayer().getUniqueId()) == session;
+	/* For a login that will not load. Does nothing if another session has taken the lease */
+	private static void releasePendingLease(UUID uuid, @Nullable PendingLogin login) {
+		if (login != null && login.mData != null) {
+			MMLog.debug(() -> "Releasing session lease of a login that will not load uuid=" + uuid);
+			SessionLease.release(uuid, login.mData.token());
+		}
 	}
 
-	/** Whether a login for this player passed pre-login and has yet to start its session */
-	boolean isLoginExpected(UUID uuid) {
-		return expectedLogin(uuid) != null;
+	/**
+	 * What the pending login for this player read, for the server's stats load, which carries only a
+	 * UUID and fires before the session starts. Null if no login is pending, or saving is disabled.
+	 * Not taken: another plugin may read the stats of the same UUID first, and each gets the same.
+	 */
+	synchronized @Nullable LoginData loginDataForStats(UUID uuid) {
+		PendingLogin login = pendingLogin(uuid);
+		if (login == null || login.mData == null) {
+			return null;
+		}
+		login.mStatsLoaded = true;
+		return login.mData;
 	}
 
-	private PlayerSession refuse(Player player, String reason) {
-		PlayerSession session = new PlayerSession(player);
-		abortLoad(session, reason);
-		return session;
+	private @Nullable PlayerSession refuse(Player player, String reason) {
+		MMLog.severe("Refusing load for player=" + player.getName() + " uuid=" + player.getUniqueId() + ": " + reason + ". Kicking to prevent data loss!");
+		runOnMainThread(() -> player.kick(LOAD_ERROR_MSG));
+		return null;
 	}
 
 	/**
@@ -291,110 +320,105 @@ public final class PlayerSessions implements Listener {
 		session.getPlayer().kick(Component.translatable("multiplayer.disconnect.duplicate_login"), PlayerKickEvent.Cause.DUPLICATE_LOGIN);
 	}
 
-	/* Waits for the previous session anywhere to release the lease; after waitForPreviousSession, whose release it may need */
+	/*
+	 * Takes the lease, waiting for the previous session anywhere to release it, and reads the login's
+	 * data with it. After waitForPreviousSession, whose release it may need.
+	 */
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
 	public void acquireLease(AsyncPlayerPreLoginEvent event) {
 		UUID uuid = event.getPlayerProfile().getId();
-		if (uuid == null || event.getLoginResult() != AsyncPlayerPreLoginEvent.Result.ALLOWED || BukkitConfigAPI.getSavingDisabled()) {
+		if (uuid == null || event.getLoginResult() != AsyncPlayerPreLoginEvent.Result.ALLOWED) {
+			return;
+		}
+		/*
+		 * The newest login wins, as over a session here. An earlier one that has not loaded has most
+		 * likely dropped, which nothing reports, and this one would wait for its lease until it expires.
+		 */
+		PendingLogin earlier;
+		synchronized (this) {
+			earlier = mPendingLogins.remove(uuid);
+		}
+		releasePendingLease(uuid, earlier);
+
+		long expiresAt = System.currentTimeMillis() + mPendingLoginTimeoutMillis;
+		if (BukkitConfigAPI.getSavingDisabled()) {
+			addPendingLogin(uuid, new PendingLogin(event, null, expiresAt));
 			return;
 		}
 		String token = SessionLease.newToken();
 		long startTime = System.currentTimeMillis();
-		String holder;
+		SessionLease.Acquired acquired;
 		try {
-			holder = SessionLease.acquire(uuid, token);
+			acquired = SessionLease.acquire(uuid, token);
 		} catch (Exception ex) {
-			MMLog.severe("Refusing login for uuid=" + uuid + " name=" + event.getName() + ": could not take their session lease", ex);
-			event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, Component.text("Could not reach the player data store, please try again", NamedTextColor.RED));
+			MMLog.severe("Refusing login for uuid=" + uuid + " name=" + event.getName() + ": could not take their session lease and read their data", ex);
+			/* The script may still run after this gave up on it; this runs after it, on the same connection */
+			SessionLease.release(uuid, token);
+			event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, Component.text("Could not load your player data, please try again", NamedTextColor.RED));
 			return;
 		}
 		long waited = System.currentTimeMillis() - startTime;
-		if (holder != null) {
-			MMLog.warning("Refusing login for uuid=" + uuid + " name=" + event.getName() + ": their session lease is still held by " + holder + " after " + waited + "ms");
+		LoginData data = acquired.data();
+		if (data == null) {
+			MMLog.warning("Refusing login for uuid=" + uuid + " name=" + event.getName() + ": their session lease is still held by " + acquired.holder() + " after " + waited + "ms");
 			event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, Component.text("Your previous session is still saving. Please try again in a minute.", NamedTextColor.RED));
 			return;
 		}
 		MMLog.debug(() -> "Took session lease for " + event.getName() + " token=" + token + " after waiting " + waited + "ms");
-		String replaced;
-		synchronized (this) {
-			replaced = mPendingLeases.put(uuid, token);
-		}
-		mPreLoginToken.set(token);
-		if (replaced != null) {
-			/* Only one login can take the lease, so this cannot happen; released to be safe */
-			SessionLease.release(uuid, replaced);
-		}
+		addPendingLogin(uuid, new PendingLogin(event, data, expiresAt));
 	}
 
-	/* Last, once nothing else will refuse the login: from here its load events may start a session */
+	private synchronized void addPendingLogin(UUID uuid, PendingLogin login) {
+		/* Any login this replaces has lost the lease, as only one holds it */
+		mPendingLogins.put(uuid, login);
+	}
+
+	/* Last: a login refused after it took the lease will never load to release it */
 	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = false)
-	public void expectLogin(AsyncPlayerPreLoginEvent event) {
+	public void dropRefusedLogin(AsyncPlayerPreLoginEvent event) {
 		UUID uuid = event.getPlayerProfile().getId();
-		String token = mPreLoginToken.get();
-		mPreLoginToken.remove();
-		if (uuid == null) {
+		if (uuid == null || event.getLoginResult() == AsyncPlayerPreLoginEvent.Result.ALLOWED) {
 			return;
 		}
-		if (event.getLoginResult() != AsyncPlayerPreLoginEvent.Result.ALLOWED) {
-			/* Refused after taking the lease: nothing will load to release it */
-			if (token != null) {
-				synchronized (this) {
-					mPendingLeases.remove(uuid, token);
-				}
-				MMLog.debug(() -> "Releasing session lease for refused login uuid=" + uuid);
-				SessionLease.release(uuid, token);
-			}
-			return;
-		}
-		CompletableFuture<?> offlineWrite;
+		PendingLogin login;
 		synchronized (this) {
-			mExpectedLogins.put(uuid, System.currentTimeMillis() + mExpectedLoginTimeoutMillis);
-			offlineWrite = mOfflineWrites.get(uuid);
-		}
-		if (offlineWrite != null) {
-			try {
-				offlineWrite.get(MonumentaRedisSyncAPI.TIMEOUT_SECONDS, TimeUnit.SECONDS);
-			} catch (InterruptedException | ExecutionException | TimeoutException ex) {
-				MMLog.warning(() -> "Login for uuid=" + uuid + " gave up waiting for an offline data write to finish");
+			login = mPendingLogins.get(uuid);
+			if (login == null || login.mEvent != event) {
+				return;
 			}
+			mPendingLogins.remove(uuid);
 		}
+		releasePendingLease(uuid, login);
 	}
 
-	/* When this player is expected to start loading by, or null if they are not, or no longer */
-	private synchronized @Nullable Long expectedLogin(UUID uuid) {
-		Long expectedUntil = mExpectedLogins.get(uuid);
-		if (expectedUntil != null && expectedUntil < System.currentTimeMillis()) {
-			mExpectedLogins.remove(uuid);
-			releasePendingLease(uuid);
+	/* The pending login for this player, or null if there is none, or it has expired, when its lease is released */
+	private synchronized @Nullable PendingLogin pendingLogin(UUID uuid) {
+		PendingLogin login = mPendingLogins.get(uuid);
+		if (login != null && login.mExpiresAt < System.currentTimeMillis()) {
+			mPendingLogins.remove(uuid);
+			releasePendingLease(uuid, login);
 			return null;
 		}
-		return expectedUntil;
+		return login;
 	}
 
-	/* A login that never loaded leaves its lease here. Guarded by this */
-	private void releasePendingLease(UUID uuid) {
-		String token = mPendingLeases.remove(uuid);
-		if (token != null) {
-			MMLog.debug(() -> "Releasing session lease of a login that never loaded uuid=" + uuid);
-			SessionLease.release(uuid, token);
-		}
-	}
-
-	/* The heartbeat: renews every lease held here (ended sessions' too, until released) and pending logins', in one script */
+	/* The heartbeat: renews the lease of every session and pending login here, in one script */
 	private void renewLeases() {
-		/* A lease that went missing is taken again only for a session still playing: an ended one's may have just been released */
+		/* A lease that went missing is taken again for a session, but not for a login that may never load */
 		Map<UUID, String> retakable = new HashMap<>();
 		Map<UUID, String> extendOnly = new HashMap<>();
 		synchronized (this) {
-			for (UUID uuid : Set.copyOf(mExpectedLogins.keySet())) {
-				expectedLogin(uuid);
+			for (UUID uuid : Set.copyOf(mPendingLogins.keySet())) {
+				PendingLogin login = pendingLogin(uuid);
+				if (login != null && login.mData != null) {
+					extendOnly.put(uuid, login.mData.token());
+				}
 			}
-			extendOnly.putAll(mPendingLeases);
 		}
 		for (PlayerSession session : mSessions.values()) {
 			String token = session.getLeaseToken();
-			if (token != null) {
-				(session.isEnded() ? extendOnly : retakable).put(session.getPlayer().getUniqueId(), token);
+			if (token != null && !session.isReleased()) {
+				retakable.put(session.getPlayer().getUniqueId(), token);
 			}
 		}
 		Map<UUID, String> leases = new HashMap<>(extendOnly);
@@ -412,10 +436,21 @@ public final class PlayerSessions implements Listener {
 		});
 	}
 
-	/** The session holding {@code token} has lost the lease to another session: fail and kick it */
-	void leaseLost(UUID uuid, @Nullable String token) {
-		PlayerSession session = active(uuid);
-		if (session == null || token == null || !token.equals(session.getLeaseToken())) {
+	/** The session or login holding {@code token} has lost the lease to another session: fail and kick it, or refuse it as it loads. Main thread */
+	static void leaseLost(UUID uuid, @Nullable String token) {
+		if (token == null) {
+			return;
+		}
+		synchronized (INSTANCE) {
+			PendingLogin login = INSTANCE.mPendingLogins.get(uuid);
+			if (login != null && login.mData != null && token.equals(login.mData.token())) {
+				MMLog.severe("Session lease for the login of uuid=" + uuid + " is held by another session; refusing it as it loads");
+				login.mLost = true;
+				return;
+			}
+		}
+		PlayerSession session = INSTANCE.active(uuid);
+		if (session == null || !token.equals(session.getLeaseToken())) {
 			return;
 		}
 		MMLog.severe("Session lease for player=" + session.getName() + " is held by another session; kicking them, and none of their saves here can be written");
@@ -425,19 +460,22 @@ public final class PlayerSessions implements Listener {
 
 	/*
 	 * Refuses a connection that must not play: its session failed, or ended because another
-	 * connection's close was taken for its own, or it is a second connection for an account already
-	 * here. The advancement load runs before this event, while the player has no game connection,
-	 * so a kick would do nothing.
+	 * connection's close was taken for its own, or it has none, as a second connection for an account
+	 * already here, or a login that loaded too late or after a newer one replaced it. The advancement
+	 * load runs before this event, while the player has no game connection, so a kick would do nothing.
 	 */
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
 	public void refuseFailedLogin(PlayerLoginEvent event) {
 		Player player = event.getPlayer();
 		PlayerSession session = mSessions.get(player.getUniqueId());
-		if (session == null) {
-			return;
+		boolean allowed;
+		if (session != null && session.belongsTo(player)) {
+			allowed = session.isLive();
+		} else {
+			boolean second = session != null && session.takeRefusedLogin(player);
+			allowed = !second && BukkitConfigAPI.getSavingDisabled();
 		}
-		boolean refused = session.belongsTo(player) ? !session.isLive() : session.takeRefusedLogin(player);
-		if (refused) {
+		if (!allowed) {
 			event.disallow(PlayerLoginEvent.Result.KICK_OTHER, LOAD_ERROR_MSG);
 		}
 	}
@@ -511,47 +549,35 @@ public final class PlayerSessions implements Listener {
 		}
 
 		MMLog.debug(() -> "Ending session " + session);
+		writeReplacement(session);
 		PlayerSession.Leaving leaving = session.getLeaving();
-		if (leaving instanceof PlayerSession.Replacement replacement) {
-			try {
-				writeReplacement(session, replacement);
-			} catch (RuntimeException ex) {
-				MMLog.severe("Failed to write " + replacement.what() + " for player=" + session.getName(), ex);
-			}
-		}
 		/* Before the session ends, which every later login of this player (here or anywhere) waits for */
 		Bukkit.getPluginManager().callEvent(new PlayerSessionEndEvent(session.getPlayer(), leaving == null ? null : leaving.departure()));
-		/* Before anything else that could fail, so the next login can never wait on this one forever */
-		session.end();
-		session.finished().whenComplete((ignored, ex) -> {
-			String token = session.getLeaseToken();
-			if (token != null) {
-				SessionLease.release(uuid, token).whenComplete((released, releaseEx) -> {
-					if (releaseEx != null) {
-						MMLog.severe("Failed to release session lease for player=" + session.getName() + "; it expires on its own", releaseEx);
-					} else {
-						MMLog.debug(() -> "Released session lease for player=" + session.getName() + " released=" + released);
-					}
-				});
-			}
-			/* Only this session: a new login may already have replaced it */
-			mSessions.remove(uuid, session);
-		});
+		try {
+			session.release();
+		} finally {
+			/* Whatever happens, so the next login can never wait on this one forever */
+			session.end();
+		}
+		/* Only this session: a new login may already have replaced it */
+		session.finished().whenComplete((ignored, ex) -> mSessions.remove(uuid, session));
 		if (BukkitConfigAPI.getScoreboardCleanupEnabled()) {
 			mAdapter.resetPlayerScores(session.getName(), Bukkit.getScoreboardManager().getMainScoreboard());
 		}
 	}
 
-	/* After the session's final save, and tracked as a save, so the lease is released only once it is written */
-	private void writeReplacement(PlayerSession session, PlayerSession.Replacement replacement) {
-		UUID uuid = session.getPlayer().getUniqueId();
-		String token = session.getLeaseToken();
+	/* Writes the data a handoff replaces the player's with, if they are leaving for one. After their final save, which redis runs first, as both go over the same connection */
+	private static void writeReplacement(PlayerSession session) {
+		if (!(session.getLeaving() instanceof PlayerSession.Replacement replacement)) {
+			return;
+		}
 		MMLog.info(() -> "Writing " + replacement.what() + " for player=" + session.getName() + " as they leave");
-		CompletableFuture<Long> write = token == null
-			? CompletableFuture.failedFuture(new IllegalStateException("the session holds no lease"))
-			: session.savesCommitted().thenCompose(ignored -> SessionLease.fencedWrite(uuid, token, replacement.write()));
-		session.trackSave(write, () -> "Failed to write " + replacement.what() + " for player=" + session.getName());
-		write.whenComplete((ignored, ex) -> replacement.onWritten().accept(ex));
+		String failureMessage = "Failed to write " + replacement.what() + " for player=" + session.getName();
+		try {
+			session.write(replacement.write(), failureMessage).whenComplete((ignored, ex) -> replacement.onWritten().accept(ex));
+		} catch (RuntimeException ex) {
+			MMLog.severe(failureMessage, ex);
+		}
 	}
 
 	/* ******************* Departures ******************* */
@@ -596,18 +622,18 @@ public final class PlayerSessions implements Listener {
 	/* ******************* Waiting for saves ******************* */
 
 	/** Completes once every save made so far for this player, by their current or just-ended session, has committed */
-	static CompletableFuture<Void> savesCommitted(Player player) {
+	static CompletableFuture<Void> writesCommitted(Player player) {
 		PlayerSession session = INSTANCE.mSessions.get(player.getUniqueId());
-		return session == null ? CompletableFuture.completedFuture(null) : session.savesCommitted();
+		return session == null ? CompletableFuture.completedFuture(null) : session.writesCommitted();
 	}
 
 	/** Runs {@code callback} (on the main thread if {@code sync}, else async) once every save made so far for this player has committed */
 	static void waitForSaves(Player player, Runnable callback, boolean sync) {
-		if (!hasPendingSaves(player) && !BukkitConfigAPI.getSavingDisabled()) {
+		if (!hasPendingWrites(player) && !BukkitConfigAPI.getSavingDisabled()) {
 			MMLog.warning("Got request to wait for save commit but no pending save operations found. This might be a bug with the plugin that uses MonumentaRedisSync");
 		}
 		long startTime = System.currentTimeMillis();
-		savesCommitted(player).orTimeout(MonumentaRedisSyncAPI.TIMEOUT_SECONDS, TimeUnit.SECONDS).whenComplete((ignored, ex) -> {
+		writesCommitted(player).orTimeout(MonumentaRedisSyncAPI.TIMEOUT_SECONDS, TimeUnit.SECONDS).whenComplete((ignored, ex) -> {
 			if (ex != null) {
 				MMLog.severe("Got timeout waiting to commit transactions for player '" + player.getName() + "'. This is very bad!", ex);
 			}
@@ -620,83 +646,70 @@ public final class PlayerSessions implements Listener {
 		});
 	}
 
-	static boolean hasPendingSaves(Player player) {
+	static boolean hasPendingWrites(Player player) {
 		PlayerSession session = INSTANCE.mSessions.get(player.getUniqueId());
-		return session != null && session.hasPendingSaves();
+		return session != null && session.hasPendingWrites();
 	}
 
-	/** Records a player data write made outside any session's saves, so shutdown waits for it. Returns it. */
-	static <T> CompletableFuture<T> trackWrite(CompletableFuture<T> write) {
+	/** Records a player data write made outside any session, so shutdown waits for it. Returns it. */
+	static <T> CompletableFuture<T> trackOtherWrite(CompletableFuture<T> write) {
 		INSTANCE.mOtherWrites.add(write);
 		write.whenComplete((ignored, ex) -> INSTANCE.mOtherWrites.remove(write));
 		return write;
 	}
 
-	/**
-	 * Claims an offline write for a player until {@code write} completes, returning false (and
-	 * claiming nothing) if they have a session here, a login under way, or another offline write
-	 * in flight. A login that starts while the write is in flight waits for it before loading.
-	 */
-	static boolean claimOfflineWrite(UUID uuid, CompletableFuture<?> write) {
+	/* For tests */
+	static boolean isPendingLoginLost(UUID uuid) {
 		synchronized (INSTANCE) {
-			if (INSTANCE.mSessions.containsKey(uuid) || INSTANCE.expectedLogin(uuid) != null || Bukkit.getPlayer(uuid) != null
-				|| INSTANCE.mOfflineWrites.putIfAbsent(uuid, write) != null) {
-				return false;
-			}
+			PendingLogin login = INSTANCE.mPendingLogins.get(uuid);
+			return login != null && login.mLost;
 		}
-		write.whenComplete((ignored, ex) -> INSTANCE.mOfflineWrites.remove(uuid, write));
-		return true;
 	}
 
 	/* For tests */
-	static void setExpectedLoginTimeoutMillis(long millis) {
-		INSTANCE.mExpectedLoginTimeoutMillis = millis;
+	static void setPendingLoginTimeoutMillis(long millis) {
+		INSTANCE.mPendingLoginTimeoutMillis = millis;
 	}
 
 	/*
-	 * Called while the plugin is being disabled, before redis is closed: waits, up to the usual
-	 * timeout, for every write of player data handed to redis to commit. The shard stops as soon as
-	 * it is empty, so the last player's final save may well still be in flight.
+	 * Called while the plugin is being disabled, before redis is closed. Sessions removed at
+	 * shutdown get no close event, so their pending handoffs are written and their leases released
+	 * here, behind their saves, as at any session's end. Then waits, up to the usual timeout, for
+	 * every write of player data handed to redis to commit: the shard stops as soon as it is empty,
+	 * so the last player's final save may well still be in flight.
 	 */
 	@SuppressWarnings("NullAway") // INSTANCE is null if enabling failed before it was created
 	static void onDisable() {
 		if (INSTANCE == null) {
 			return;
 		}
-		/* Sessions removed at shutdown get no close event, so their pending handoffs are written here */
 		for (PlayerSession session : INSTANCE.mSessions.values()) {
-			if (!session.isEnded() && session.getLeaving() instanceof PlayerSession.Replacement replacement) {
-				INSTANCE.writeReplacement(session, replacement);
+			if (!session.isEnded()) {
+				writeReplacement(session);
 			}
+			session.release();
 		}
-		CompletableFuture<?>[] writes = Stream.concat(
-				INSTANCE.mSessions.values().stream().map(PlayerSession::savesCommitted),
-				INSTANCE.mOtherWrites.stream())
+		Map<UUID, String> pendingLeases = new HashMap<>();
+		synchronized (INSTANCE) {
+			INSTANCE.mPendingLogins.forEach((uuid, login) -> {
+				if (login.mData != null) {
+					pendingLeases.put(uuid, login.mData.token());
+				}
+			});
+		}
+		CompletableFuture<?>[] writes = Stream.of(
+				INSTANCE.mSessions.values().stream().map(PlayerSession::writesCommitted),
+				INSTANCE.mOtherWrites.stream(),
+				Stream.of(SessionLease.release(pendingLeases)))
+			.flatMap(stream -> stream)
 			.toArray(CompletableFuture<?>[]::new);
 		long startTime = System.currentTimeMillis();
 		try {
 			CompletableFuture.allOf(writes).get(MonumentaRedisSyncAPI.TIMEOUT_SECONDS, TimeUnit.SECONDS);
 			MMLog.info(() -> "Waited " + (System.currentTimeMillis() - startTime) + "ms for player data writes to commit before closing redis");
 		} catch (InterruptedException | ExecutionException | TimeoutException ex) {
-			MMLog.severe("Player data writes still in flight when closing redis may be lost", ex);
-		}
-
-		/* Sessions removed at shutdown get no close event, so never released their leases */
-		Map<UUID, String> leases = new HashMap<>();
-		synchronized (INSTANCE) {
-			leases.putAll(INSTANCE.mPendingLeases);
-		}
-		for (PlayerSession session : INSTANCE.mSessions.values()) {
-			/* One whose saves may still land must expire instead, or a login elsewhere could load before them */
-			if (session.getLeaseToken() != null && !session.hasPendingSaves()) {
-				leases.put(session.getPlayer().getUniqueId(), session.getLeaseToken());
-			}
-		}
-		try {
-			long released = SessionLease.release(leases).get(MonumentaRedisSyncAPI.TIMEOUT_SECONDS, TimeUnit.SECONDS);
-			MMLog.info(() -> "Released " + released + " of " + leases.size() + " session leases at shutdown");
-		} catch (InterruptedException | ExecutionException | TimeoutException ex) {
-			MMLog.severe("Failed to release session leases at shutdown; they expire on their own in " + SessionLease.TTL_MILLIS / 1000 + "s", ex);
+			MMLog.severe("Player data writes still in flight when closing redis may be lost; leases not released expire on their own in "
+				+ SessionLease.TTL_MILLIS / 1000 + "s", ex);
 		}
 	}
 

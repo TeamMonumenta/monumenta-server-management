@@ -73,6 +73,8 @@ testing {
  */
 /* LifecycleFuzzTest knobs: -Pmrs.fuzz.seeds=200 runs more seeds, -Pmrs.fuzz.seed=N reruns one */
 tasks.named<Test>("test") {
+	/* LifecycleFuzzTest takes as long as all the others together. Each JVM starts its own redis, so they do not interfere */
+	maxParallelForks = 2
 	listOf("mrs.fuzz.seeds", "mrs.fuzz.seed").forEach { key ->
 		project.findProperty(key)?.let { systemProperty(key, it.toString()) }
 	}
