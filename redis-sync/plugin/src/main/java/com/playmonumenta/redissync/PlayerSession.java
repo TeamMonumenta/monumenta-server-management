@@ -9,6 +9,7 @@ import io.lettuce.core.TransactionResult;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
@@ -25,18 +26,23 @@ import org.jetbrains.annotations.Nullable;
  * connection can never save over a newer one.
  *
  * <p>What the plugin keeps about a connection lives here, so it all starts and ends together: the
- * data cached from redis, the saves handed to redis that have not committed yet, and why the
- * player is leaving ({@link Leaving}), if they are.
+ * session lease, the data cached from redis, the writes handed to redis that have not committed
+ * yet, and why the player is leaving ({@link Leaving}), if they are.
+ *
+ * <p>Every write of the session (its saves, a handoff's replacement, locations set through the
+ * API, and last the release of its lease) goes through {@link #write} or {@link #release}, over
+ * one redis connection, so redis runs them in the order they were made.
  */
 final class PlayerSession {
 	/**
 	 * <pre>
 	 * LOADING --join over--> PLAYING
-	 * LOADING, PLAYING --load failed, or superseded while loading--> FAILED
+	 * LOADING --load failed, or superseded--> FAILED
+	 * LOADING, PLAYING --lease lost--> FAILED
 	 * any --connection closed--> ENDED
 	 * </pre>
-	 * PLAYING can fail when a datapack reload's advancement load fails. A connection refused as it
-	 * starts loading gets a session that is FAILED from the start and never kept.
+	 * A login refused as its session starts (its lease lost, or its stats never loaded) gets a
+	 * session that is FAILED from the start.
 	 */
 	enum State {
 		/** From the first load event until the join event is over. Not saved: other plugins have not loaded their state yet */
@@ -77,8 +83,12 @@ final class PlayerSession {
 	private volatile State mState = State.LOADING;
 	/* Main thread only */
 	private @Nullable Leaving mLeaving = null;
-	/* This session's lease token; null if it holds none (saving disabled, or not kept) */
+	/* Null if the session holds no lease (saving disabled, or refused as it started) */
 	private final @Nullable String mLeaseToken;
+	/* Guarded by this */
+	private boolean mReleased = false;
+	/* What pre-login read, until the playerdata load has loaded it. Main thread only */
+	private @Nullable LoginData mLoginData;
 
 	/*
 	 * Another connection for this account refused while loading, until PlayerLoginEvent refuses it
@@ -98,27 +108,48 @@ final class PlayerSession {
 	/* A playerdata save pushed, and the stats save of the same full save has not come yet */
 	private boolean mAwaitingStatsSave = false;
 	private boolean mUnpairedAdvancementsAtHead = false;
+	/* What the server held as of the login or the last advancements save, for a datapack reload to load back. Main thread only */
+	private @Nullable String mAdvancements = null;
 
 	private JsonObject mPluginData = new JsonObject();
 	private Map<String, String> mShardData = new HashMap<>();
 	private ContentData mContentData = new ContentData("");
-	private @Nullable PlayerStats mStats = null;
+	private PlayerStats mStats = new PlayerStats();
 
-	private final Set<CompletableFuture<?>> mPendingSaves = ConcurrentHashMap.newKeySet();
+	private final Set<CompletableFuture<?>> mPendingWrites = ConcurrentHashMap.newKeySet();
 	private final CompletableFuture<Void> mEnded = new CompletableFuture<>();
 
-	PlayerSession(Player player) {
-		this(player, null);
-	}
-
-	PlayerSession(Player player, @Nullable String leaseToken) {
+	/** A login's session, with what it read at pre-login; null for a session that never writes (saving is disabled, or the login is refused) */
+	PlayerSession(Player player, @Nullable LoginData loginData) {
 		mPlayer = player;
 		mName = player.getName();
-		mLeaseToken = leaseToken;
+		mLoginData = loginData;
+		if (loginData == null) {
+			mLeaseToken = null;
+			return;
+		}
+		mLeaseToken = loginData.token();
+		mStats = loginData.stats();
+		mAdvancements = loginData.advancements();
+		/* From the start, so a location set during the load builds on it */
+		mShardData = loginData.shardData();
 	}
 
 	@Nullable String getLeaseToken() {
 		return mLeaseToken;
+	}
+
+	synchronized boolean isReleased() {
+		return mReleased;
+	}
+
+	/** What pre-login read, or null once the playerdata load has taken it, or if the session holds no lease */
+	@Nullable LoginData getLoginData() {
+		return mLoginData;
+	}
+
+	void dropLoginData() {
+		mLoginData = null;
 	}
 
 	boolean belongsTo(Player player) {
@@ -169,7 +200,7 @@ final class PlayerSession {
 
 	/**
 	 * The connection has closed. No save can be made after this, so {@link #finished()} completes
-	 * once the saves already made (and any replacement written after them) have committed.
+	 * once the writes already made have committed.
 	 */
 	void end() {
 		setState(State.ENDED);
@@ -234,13 +265,9 @@ final class PlayerSession {
 		mPluginData = pluginData;
 	}
 
-	/** The player's locations on every shard and world, for the API to look up without reading redis */
+	/** The player's locations on every shard and world, as last loaded or written. Main thread only */
 	Map<String, String> getShardData() {
 		return mShardData;
-	}
-
-	void setShardData(Map<String, String> shardData) {
-		mShardData = shardData;
 	}
 
 	ContentData getContentData() {
@@ -251,16 +278,50 @@ final class PlayerSession {
 		mContentData = contentData;
 	}
 
-	/** The player's 64-bit stats, and the values the server was handed in their place; null until the login's stats load is taken */
-	@Nullable PlayerStats getStats() {
+	/** The player's 64-bit stats, and the values the server was handed in their place */
+	PlayerStats getStats() {
 		return mStats;
 	}
 
-	void setStats(PlayerStats stats) {
-		mStats = stats;
+	/* ******************* Writes ******************* */
+
+	/**
+	 * Writes {@code write} if the session still holds its lease. A write that finds the lease lost
+	 * fails, and the session is failed and its player kicked.
+	 */
+	synchronized CompletableFuture<Long> write(SessionLease.FencedWrite write, String failureMessage) {
+		String token = mLeaseToken;
+		if (token == null || mReleased) {
+			String why = token == null ? "the session holds no lease" : "the session has released its lease";
+			MMLog.severe(failureMessage + ": " + why);
+			return CompletableFuture.failedFuture(new IllegalStateException(why));
+		}
+		UUID uuid = mPlayer.getUniqueId();
+		CompletableFuture<Long> result = SessionLease.fencedWrite(uuid, token, write);
+		trackWrite(result, () -> failureMessage);
+		result.whenComplete((ignored, ex) -> {
+			if (SessionLease.isLeaseLost(ex)) {
+				PlayerSessions.runOnMainThread(() -> PlayerSessions.leaseLost(uuid, token));
+			}
+		});
+		return result;
 	}
 
-	/* ******************* Saves ******************* */
+	/**
+	 * Sends the release of the lease as the session's last write. Redis runs it after the others,
+	 * so it is sent without waiting for them. Nothing is written after it, since a write from this
+	 * session, the last writer, could take the lease again.
+	 */
+	synchronized void release() {
+		String token = mLeaseToken;
+		if (token == null || mReleased) {
+			return;
+		}
+		mReleased = true;
+		CompletableFuture<Long> release = SessionLease.release(mPlayer.getUniqueId(), token);
+		trackWrite(release, () -> "Failed to release session lease for player=" + mName + "; it expires on its own");
+		release.thenAccept(released -> MMLog.debug(() -> "Released session lease for player=" + mName + " released=" + released));
+	}
 
 	/** A playerdata save is being made. It pushes onto every history list except stats and advancements, whose saves follow it */
 	void beginPlayerdataSave() {
@@ -283,18 +344,28 @@ final class PlayerSession {
 	 * entry rather than push a new one: it should if that entry was pushed by an advancements save
 	 * that was not part of a full save, and so has no matching entry on the other lists.
 	 */
-	boolean beginAdvancementsSave() {
+	boolean beginAdvancementsSave(String json) {
 		boolean replaceHead = mUnpairedAdvancementsAtHead;
-		mUnpairedAdvancementsAtHead = !mAwaitingAdvancementsSave;
+		boolean lone = !mAwaitingAdvancementsSave;
+		mUnpairedAdvancementsAtHead = lone;
 		mAwaitingAdvancementsSave = false;
+		mAdvancements = json;
 		return replaceHead;
 	}
 
-	/** Records a write of the player's data handed to redis, for anything that must see it committed to wait for */
-	void trackSave(CompletableFuture<?> save, Supplier<String> failureMessage) {
-		mPendingSaves.add(save);
-		save.whenComplete((result, ex) -> {
-			mPendingSaves.remove(save);
+	/**
+	 * The advancements the server held as of the login or the last advancements save; null for a
+	 * new player who has not saved yet. A datapack reload saves advancements and then loads them
+	 * again, so this is what it gets back, even if the save failed.
+	 */
+	@Nullable String getAdvancements() {
+		return mAdvancements;
+	}
+
+	private void trackWrite(CompletableFuture<?> write, Supplier<String> failureMessage) {
+		mPendingWrites.add(write);
+		write.whenComplete((result, ex) -> {
+			mPendingWrites.remove(write);
 			Throwable failure = ex != null ? ex : result instanceof TransactionResult transaction ? RedisAPI.firstCommandError(transaction) : null;
 			if (failure != null) {
 				MMLog.severe(failureMessage.get(), failure);
@@ -302,21 +373,21 @@ final class PlayerSession {
 		});
 	}
 
-	/** Completes once every save made so far has been acknowledged by redis, successfully or not */
-	CompletableFuture<Void> savesCommitted() {
-		CompletableFuture<?>[] saves = mPendingSaves.toArray(new CompletableFuture<?>[0]);
-		/* Failures are logged as they happen; waiting only needs to know the save is over */
-		return CompletableFuture.allOf(saves).handle((ignored, ex) -> null);
+	/** Completes once every write made so far has been acknowledged by redis, successfully or not */
+	CompletableFuture<Void> writesCommitted() {
+		CompletableFuture<?>[] writes = mPendingWrites.toArray(new CompletableFuture<?>[0]);
+		/* Failures are logged as they happen; waiting only needs to know the write is over */
+		return CompletableFuture.allOf(writes).handle((ignored, ex) -> null);
 	}
 
-	boolean hasPendingSaves() {
-		/* Not isEmpty(): a save leaves the set in its own completion callback, which can run after something waiting on it */
-		return mPendingSaves.stream().anyMatch(save -> !save.isDone());
+	boolean hasPendingWrites() {
+		/* Not isEmpty(): a write leaves the set in its own completion callback, which can run after something waiting on it */
+		return mPendingWrites.stream().anyMatch(write -> !write.isDone());
 	}
 
-	/** Completes once the session has ended and every save it made has been acknowledged by redis */
+	/** Completes once the session has ended and every write it made (the release last) has been acknowledged by redis */
 	CompletableFuture<Void> finished() {
-		return mEnded.thenCompose(ignored -> savesCommitted());
+		return mEnded.thenCompose(ignored -> writesCommitted());
 	}
 
 	@Override

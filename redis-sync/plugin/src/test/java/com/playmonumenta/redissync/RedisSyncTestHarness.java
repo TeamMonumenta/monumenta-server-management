@@ -28,9 +28,7 @@ import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -115,21 +113,19 @@ import org.junit.jupiter.api.extension.ParameterResolver;
  * </ul>
  *
  * <h2>Progress</h2>
- * A player's data is stored in four places, written over two redis connections that are not
- * ordered against each other: playerdata (bytes), and scores, stats and advancements (strings).
- * {@link #setProgress} sets one number in all four, and {@link #progress} reads it back, failing
- * if they disagree, so a test that checks progress after a login checks both connections.
+ * A player's data is stored in four places, written by three scripts in a full
+ * save: playerdata with scores, then stats, then advancements. {@link #setProgress} sets one number
+ * in all four, and {@link #progress} reads it back, failing if they disagree.
  *
  * <h2>Stats</h2>
  * The server holds stats as ints in its stats counter, which {@link TestVersionAdapter#getLiveStats}
- * stands in for: whatever the stats load provided, or its own stats file
- * ({@link #setLocalStatsFile}) if the load provided nothing. {@link #incrementStat} counts as the
- * server does, stopping at Integer.MAX_VALUE.
+ * stands in for: whatever the stats load provided, or none if it provided nothing.
+ * {@link #incrementStat} counts as the server does, stopping at Integer.MAX_VALUE.
  */
 public final class RedisSyncTestHarness implements AutoCloseable {
 	/** Long enough to cover a local redis round trip, short enough to fail fast. */
 	private static final long AWAIT_TIMEOUT_MS = 15_000;
-	private static final File UNUSED_PATH = new File("unused-in-tests");
+	public static final File UNUSED_PATH = new File("unused-in-tests");
 	private static final String PROGRESS_OBJECTIVE = "Progress";
 	public static final String CUSTOM_STATS = "minecraft:custom";
 	public static final String PROGRESS_STAT = "test:progress";
@@ -144,8 +140,6 @@ public final class RedisSyncTestHarness implements AutoCloseable {
 	/* The harness's own connection, so pausing redis or reading what it holds never queues behind the plugin */
 	private final RedisClient mControlClient;
 	private final StatefulRedisConnection<String, String> mControlConnection;
-	/* The server's own stats files, which it reads when a stats load provides nothing */
-	private final Map<UUID, JsonObject> mLocalStatsFiles = new ConcurrentHashMap<>();
 
 	/* How long a login waits for a session lease in tests */
 	public static final long ACQUIRE_WAIT_MILLIS = 200;
@@ -335,13 +329,6 @@ public final class RedisSyncTestHarness implements AutoCloseable {
 		return saved == null ? null : statIn(JsonParser.parseString(saved).getAsJsonObject(), namespace, stat);
 	}
 
-	/** Stats JSON holding just the given stat, as the server would write it */
-	public static JsonObject statsWith(String namespace, String stat, long value) {
-		JsonObject stats = TestVersionAdapter.emptyStats();
-		putStat(stats, namespace, stat, value);
-		return stats;
-	}
-
 	public static @Nullable Long statIn(JsonObject statsJson, String namespace, String stat) {
 		JsonElement stats = statsJson.get("stats");
 		if (stats == null || !stats.getAsJsonObject().has(namespace)) {
@@ -349,11 +336,6 @@ public final class RedisSyncTestHarness implements AutoCloseable {
 		}
 		JsonElement value = stats.getAsJsonObject().getAsJsonObject(namespace).get(stat);
 		return value == null ? null : value.getAsLong();
-	}
-
-	/** Creates a local stats file for this player, which the server reads if the stats load provides nothing */
-	public void setLocalStatsFile(UUID uuid, JsonObject stats) {
-		mLocalStatsFiles.put(uuid, stats);
 	}
 
 	/**
@@ -364,14 +346,13 @@ public final class RedisSyncTestHarness implements AutoCloseable {
 		return loadStats(uuid);
 	}
 
-	/* The server's stats counter for a player: whatever the stats load provides, or else its own stats file */
+	/* The server's stats counter for a player: whatever the stats load provides, or else none, as the server has no stats file */
 	private JsonObject loadStats(UUID uuid) {
 		ServerStatsDataLoadEvent load = new ServerStatsDataLoadEvent(TestVersionAdapter.statsFile(uuid));
 		callEvent(load);
 		String json = load.getJsonData();
 		if (json == null) {
-			JsonObject local = mLocalStatsFiles.get(uuid);
-			return local == null ? TestVersionAdapter.emptyStats() : local.deepCopy();
+			return TestVersionAdapter.emptyStats();
 		}
 		try {
 			return JsonParser.parseString(json).getAsJsonObject();
@@ -816,6 +797,15 @@ public final class RedisSyncTestHarness implements AutoCloseable {
 	 * plugin's commands: a read sees exactly what redis has committed.
 	 */
 
+	/** The holder of the player's session lease, or null; unchecked, for awaitWithTicks */
+	public @Nullable String leaseHolder(UUID uuid) {
+		try {
+			return redisGet(SessionLease.key(uuid));
+		} catch (Exception ex) {
+			throw new IllegalStateException(ex);
+		}
+	}
+
 	public @Nullable String redisGet(String key) throws Exception {
 		return mControlConnection.async().get(key).get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
 	}
@@ -849,6 +839,10 @@ public final class RedisSyncTestHarness implements AutoCloseable {
 		return mControlConnection.async().hget(path, field).get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
 	}
 
+	public void redisHashSet(String path, String field, String value) throws Exception {
+		mControlConnection.async().hset(path, field, value).get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+	}
+
 	public void redisSetListEntry(String path, int index, String value) throws Exception {
 		mControlConnection.async().lset(path, index, value).get(AWAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
 	}
@@ -869,10 +863,11 @@ public final class RedisSyncTestHarness implements AutoCloseable {
 	/* ******************* Server events ******************* */
 
 	/**
-	 * Replaces the plugin's listeners with fresh ones, as a plugin reload (PlugMan, /reload) would,
-	 * with any players still online.
+	 * Disables the plugin and replaces its listeners with fresh ones, as a plugin reload (PlugMan,
+	 * /reload) would, with any players still online.
 	 */
 	public void reloadPlugin() {
+		PlayerSessions.onDisable();
 		HandlerList.unregisterAll(mPlugin);
 		MonumentaRedisSync.registerPlayerDataListeners(mPlugin, mAdapter);
 	}

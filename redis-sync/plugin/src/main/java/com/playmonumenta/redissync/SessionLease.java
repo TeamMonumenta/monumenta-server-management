@@ -2,8 +2,6 @@ package com.playmonumenta.redissync;
 
 import io.lettuce.core.RedisFuture;
 import io.lettuce.core.ScriptOutputType;
-import io.lettuce.core.SetArgs;
-import io.lettuce.core.TransactionResult;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.ArrayList;
@@ -13,12 +11,13 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 import org.jetbrains.annotations.Nullable;
 
 /**
  * A player's session lease, {@code <domain>:session:<uuid>}: the token of the one session allowed to
- * save their data. Taken at pre-login, renewed by a per-shard heartbeat, checked by every save, and
- * released once the session's saves have committed. See ARCHITECTURE.md, "Session leases".
+ * write their data. Taken at pre-login, renewed by a per-shard heartbeat, checked by every write, and
+ * released by the session's last write. See ARCHITECTURE.md, "Session leases".
  */
 final class SessionLease {
 	static final long TTL_MILLIS = 90_000;
@@ -117,16 +116,6 @@ final class SessionLease {
 		return released
 		""";
 
-	/* Deletes the lease if its holder is a session of this shard. ARGV[1]: "<shard>:" */
-	private static final String RELEASE_PREFIX_SCRIPT = """
-		local holder = redis.call('GET', KEYS[1])
-		if holder and string.sub(holder, 1, #ARGV[1]) == ARGV[1] then
-			redis.call('DEL', KEYS[1])
-			return 1
-		end
-		return 0
-		""";
-
 	private SessionLease() {
 	}
 
@@ -148,23 +137,46 @@ final class SessionLease {
 		return value.getBytes(StandardCharsets.UTF_8);
 	}
 
-	/** Takes the lease, waiting up to the acquire wait for its holder. Blocks. Returns null if taken, else the holder */
-	static @Nullable String acquire(UUID uuid, String token) throws Exception {
-		String key = key(uuid);
+	/*
+	 * KEYS[1]: the lease, then LoginData's keys. ARGV[1]: token, ARGV[2]: TTL ms. Takes the lease if
+	 * it is free. If this token then holds it, also reads everything the login loads, which from
+	 * then on nothing but this login's session can write. Returns {holder, read...}.
+	 */
+	private static final String ACQUIRE_SCRIPT = """
+		redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2])
+		local holder = redis.call('GET', KEYS[1])
+		if holder ~= ARGV[1] then return {holder} end
+		""" + LoginData.READ_LUA + """
+		table.insert(read, 1, holder)
+		return read
+		""";
+
+	/** The login's data if the lease was taken, else null; and the lease's holder */
+	record Acquired(@Nullable LoginData data, String holder) {
+	}
+
+	/**
+	 * Takes the lease, waiting up to the acquire wait for its holder, and reads what the login loads
+	 * in the same step. Blocks. If this throws, the script may still have run or run later, so the
+	 * caller releases the token.
+	 */
+	static Acquired acquire(UUID uuid, String token) throws Exception {
+		String[] keys = Stream.concat(Stream.of(key(uuid)), Stream.of(LoginData.keys(uuid))).toArray(String[]::new);
+		byte[][] args = {bytes(token), bytes(Long.toString(TTL_MILLIS))};
 		long deadline = System.currentTimeMillis() + mAcquireWaitMillis;
 		long sleep = 25;
 		while (true) {
-			TransactionResult result = RedisAPI.multiStringBytes(conn -> {
-				conn.set(key, bytes(token), SetArgs.Builder.nx().px(TTL_MILLIS));
-				conn.get(key);
-			}).get(MonumentaRedisSyncAPI.TIMEOUT_SECONDS, TimeUnit.SECONDS);
-			byte[] current = result.get(1);
-			String holder = current == null ? "(none)" : new String(current, StandardCharsets.UTF_8);
+			RedisFuture<List<Object>> future;
+			try (RedisAPI.BorrowedCommands<String, byte[]> conn = RedisAPI.borrowStringBytes()) {
+				future = conn.eval(ACQUIRE_SCRIPT, ScriptOutputType.MULTI, keys, args);
+			}
+			List<Object> result = future.get(MonumentaRedisSyncAPI.TIMEOUT_SECONDS, TimeUnit.SECONDS);
+			String holder = result.get(0) instanceof byte[] current ? new String(current, StandardCharsets.UTF_8) : "(none)";
 			if (token.equals(holder)) {
-				return null;
+				return new Acquired(LoginData.parse(token, result, 1), holder);
 			}
 			if (System.currentTimeMillis() + sleep > deadline) {
-				return holder;
+				return new Acquired(null, holder);
 			}
 			Thread.sleep(sleep);
 			sleep = Math.min(sleep * 2, 250);
@@ -173,8 +185,8 @@ final class SessionLease {
 
 	/**
 	 * Renews these leases (key: player, value: token): {@code retakable} ones are taken again if missing,
-	 * {@code extendOnly} ones (sessions that ended, logins not yet loaded) only extended. Completes with
-	 * the players whose lease someone else holds, or whose data another session wrote since.
+	 * {@code extendOnly} ones (logins not yet loaded) only extended. Completes with the players whose
+	 * lease another session holds, or whose data another session wrote since.
 	 */
 	static CompletableFuture<List<UUID>> renew(Map<UUID, String> retakable, Map<UUID, String> extendOnly) {
 		if (retakable.isEmpty() && extendOnly.isEmpty()) {
@@ -232,15 +244,6 @@ final class SessionLease {
 	/* For tests */
 	static void setAcquireWaitMillis(long millis) {
 		mAcquireWaitMillis = millis;
-	}
-
-	/** Deletes a lease held by any session of this shard: for players found online after a plugin reload */
-	static CompletableFuture<Long> releaseIfHeldByThisShard(UUID uuid) {
-		RedisFuture<Long> result;
-		try (RedisAPI.BorrowedCommands<String, byte[]> conn = RedisAPI.borrowStringBytes()) {
-			result = conn.eval(RELEASE_PREFIX_SCRIPT, ScriptOutputType.INTEGER, new String[] {key(uuid)}, bytes(CommonConfig.getShardName() + ":"));
-		}
-		return result.toCompletableFuture();
 	}
 
 	static boolean isLeaseLost(@Nullable Throwable ex) {

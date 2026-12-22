@@ -53,15 +53,15 @@ The same plugin jar runs on every shard and on the proxy.
   through it.
 
 The core idea: **a player's data has one owner at a time**, the session holding their lease.
-A session takes the lease as it logs in, writes only while it holds it, and releases it once its
-last save has committed. A transfer is then just a logout followed by a login, and the login
+A session takes the lease as it logs in, writes only while it holds it, and releases it behind its
+last save, so that redis runs the release after it. A transfer is then just a logout followed by a login, and the login
 cannot load until the logout's save is in.
 
 ## Data in redis
 
 | Key | Holds |
 |---|---|
-| `<domain>:playerdata:<uuid>:data`, `:advancements`, `:scores`, `:stats`, `:plugins`, `:content`, `:history` | History lists, newest first. Every full save pushes one entry onto each, so index *n* of every list is the same save. For players who played before stats were stored in redis, the stats list is shorter, but its index *n* still refers to the same save as on the other lists |
+| `<domain>:playerdata:<uuid>:data`, `:advancements`, `:scores`, `:stats`, `:plugins`, `:content`, `:history` | History lists, newest first. Every full save pushes one entry onto each, so index *n* of every list is the same save. Monumenta's weekly update trims every list to its newest entry, to save memory, so a rollback can't reach past it |
 | `<domain>:playerdata:<uuid>:sharddata` | Hash: position and world per shard and world, outside the history |
 | `<domain>:session:<uuid>` | The session lease: the token of the session that may save, with a TTL |
 | `<domain>:session:<uuid>:writer` | The token of the last session that saved the player, kept an hour |
@@ -72,7 +72,8 @@ Rollback, stash get and loadFromPlayer read every list at one index, so the list
 A full save is three Lua scripts on one connection: one writes playerdata, scores, plugin data,
 content, history and shard data together, then one stats, then one advancements. Each checks the lease first
 (see Session leases). That connection is FIFO, so a player's saves commit in the order they were
-made.
+made. Every other write of a session goes over it too (a handoff's replacement, locations set
+through the API, and last the release of its lease), and so does the read at login.
 
 ## Components
 
@@ -102,15 +103,15 @@ connection's.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> LOADING: first load event of an expected login
+    [*] --> LOADING: first load event of a pending login
     [*] --> FAILED: refused as it starts loading
     LOADING --> PLAYING: tick after PlayerJoinEvent
     LOADING --> FAILED: load failed, or superseded
-    PLAYING --> FAILED: advancement reload failed, or lease lost
+    PLAYING --> FAILED: lease lost
     LOADING --> ENDED: connection closed
     PLAYING --> ENDED: connection closed
     FAILED --> ENDED: connection closed
-    ENDED --> [*]: saves committed, lease released
+    ENDED --> [*]: writes committed, the release last
 ```
 
 - **LOADING.** Not saved yet: other plugins load their own state in their join handlers, and a
@@ -124,22 +125,30 @@ stateDiagram-v2
 - **ENDED.** The connection has closed. PlayerSessionEndEvent fires just before, for plugins to
   drop what they keep for the player: every later login of the player waits for this session to
   end (here, directly; elsewhere, through the lease), so no plugin needs a timer to tell a stale
-  cache from a new one. An ended session stays registered until every save it made has
-  committed, so a reconnect here can wait for it. Then its lease is released and it is removed.
+  cache from a new one. Its lease is released as it ends, behind its other writes. It stays
+  registered until every write it made has committed, so a reconnect here can wait for it.
 
 Everything the plugin caches for the player (plugin data, shard data, content data) lives on the
 session, so it disappears when the connection closes.
 
 ### Which connections get a session
 
-Only logins that pass `AsyncPlayerPreLoginEvent` get a session that is kept. Any other load event
-gets one that is not: it loads as usual, but nothing saves it, and nothing ends it. That covers
-NPC plugins' fake players, which fire load events but never a close event.
+Only logins that pass `AsyncPlayerPreLoginEvent` get a session. Any other load event is a fake
+player's (NPC plugins construct them), which never fires a close event, so its session would never
+end: it gets none, loads nothing from redis and is never saved.
 
-Pre-login records the login as *expected* for a minute, and takes the player's lease. Its first
-load event takes both. A login that drops in between leaves no close event, so the expectation
-expires (and its lease is released) rather than lingering until some fake player with the UUID
-starts a session that never ends.
+Pre-login keeps each login it lets through as the player's *pending login*, holding their lease,
+and the login's first load event turns it into the session. A login that drops in between has no
+session for its close to end, so:
+
+- The player's next login on this shard takes over from the pending one, releasing its lease
+  rather than waiting for it. If the earlier login was still on its way after all, whichever loads
+  first gets the session, and the other is refused.
+- A pending login expires after a minute, and its lease is released, rather than lingering until
+  some fake player with the UUID starts a session that never ends.
+
+A login that reaches PlayerLoginEvent without a session (its pending login expired or was taken
+over) is refused there.
 
 ### Which connection a close belongs to
 
@@ -170,17 +179,17 @@ sequenceDiagram
     participant R as Redis
     P->>S: AsyncPlayerPreLoginEvent (async thread)
     S->>S: wait for the previous session here to finish
-    S->>R: take the lease (waits for the previous holder anywhere)
-    S->>S: expect this login, wait for any offline edit in flight
+    S->>R: take the lease and read the login's data, in one script (waits for the previous holder anywhere)
+    S->>S: pending login: token, data, parsed stats
     P->>D: ServerStatsDataLoadEvent (UUID only)
-    D->>R: read stats, handed to the server (a failure is remembered by UUID)
+    D->>S: the pending login's stats, handed to the server
     P->>D: PlayerAdvancementDataLoadEvent
-    D->>S: sessionForLoad: new session, LOADING (failed, if its stats failed to load), takes the lease token
-    D->>R: read advancements
-    P->>S: PlayerLoginEvent: refuse if its session is not live
+    D->>S: sessionForLoad: the pending login becomes a session, LOADING
+    D->>D: advancements from the login's data
+    P->>S: PlayerLoginEvent: refuse unless its session is live
     Note over P: configuration phase
     P->>D: PlayerDataLoadEvent
-    D->>R: read playerdata, scores, plugin data...
+    D->>D: playerdata, scores, plugin data... from the login's data, which the session then drops
     P->>S: PlayerJoinEvent
     S-->>S: next tick: PLAYING
     loop autosaves, API saves
@@ -190,16 +199,45 @@ sequenceDiagram
     P->>D: PlayerQuitEvent, then the final save
     D->>R: fenced write (tracked)
     P->>S: PlayerConnectionCloseEvent
-    S->>S: PlayerSessionEndEvent, ENDED
-    R-->>S: final save committed
-    S->>R: release the lease
+    S->>S: PlayerSessionEndEvent
+    S->>R: release the lease (redis runs it after the final save)
+    S->>S: ENDED
+    R-->>S: final save committed, lease released: finished
 ```
 
 A player reconnecting straight after leaving can reach pre-login before their previous
 connection here has closed, or before its final save has committed. Pre-login, on its async
 thread (the one place a login can block), therefore waits up to `TIMEOUT_SECONDS` for the
-previous session's `finished()`: closed, with every save it made committed. It then takes the
+previous session's `finished()`: closed, with every write it made committed. It then takes the
 lease, which covers the same wait for a session on another shard.
+
+### What a login reads
+
+No load event reads redis. Pre-login takes the lease with a script (`SessionLease.acquire`)
+that, if the lease is now this login's, also returns everything the login loads: the newest entry
+of the data, advancements, scores, plugins, content and stats lists, and the shard data hash
+(`LoginData`). The stats are parsed there too, off the main thread; stats that can't be parsed
+refuse the login, since their 64-bit values are nowhere else. All of it is kept as the player's
+pending login, with the lease token, until the first load event turns it into the session.
+
+Nothing can write the player's data between that read and the session's own writes:
+
+- Every session's writes are fenced by its token, so another session's fail.
+- An offline edit checks for a lease in the script that writes, so one after the read is refused,
+  and one before it is in the data.
+- A handoff's replacement is written before the previous session releases the lease.
+- The previous session here finished, with every write committed, before the lease was taken.
+
+A pending login that is refused later in pre-login, or never loads within a minute, releases the
+lease. If the heartbeat finds its lease held by someone else, the login is refused as it loads.
+If the acquire times out on this side, the script may still run later, so a release of its token
+is sent after it.
+
+A load event that gets nothing from this plugin makes the server fall back to its own file for the
+player, if it has one, which may be years old. That is harmless for a fake player or an offline
+inventory view, which are never saved. A second playerdata load of a player in the game
+(`Player#loadData`, called by another plugin) would put that file's contents over what they have,
+so it is ignored and the server is pointed at no file.
 
 If the previous connection is still open (the client dropped and came back before the server
 noticed), the newest login wins, as in vanilla. Pre-login supersedes the old connection before
@@ -209,22 +247,25 @@ and is kicked when it joins.
 
 ## Saves, and waiting for them
 
-Every write of a player's data made through their session is tracked on it: their saves, and a
-handoff's replacement. `savesCommitted()` completes when all of them have been acknowledged by
-redis, successfully or not; failures are logged as they happen. `finished()` is the same, but
-only once the session has ended, so no more can be added.
+Every write of a player's data made through their session goes through `PlayerSession.write`,
+and is tracked on it: their saves, a handoff's replacement, locations set through the API, and
+last `PlayerSession.release`. `writesCommitted()` completes when all of them have been
+acknowledged by redis, successfully or not; failures are logged as they happen. `finished()` is
+the same, but only once the session has ended, so no more can be added.
 
 | Who waits | For | Where |
 |---|---|---|
 | A login here | the previous session's `finished()` | `PlayerSessions.waitForPreviousSession` |
-| A login anywhere | the previous session's lease release, which follows its `finished()` | `PlayerSessions.acquireLease` |
+| A login anywhere | the previous session's lease release, which redis runs after its writes | `PlayerSessions.acquireLease` |
 | The proxy, switching a player | the lease release | `CleanSwitchListener.awaitLeaseReleased` |
-| Rollback, loadFromPlayer | the saves made so far (the source player's, for loadFromPlayer), before reading | `MonumentaRedisSyncAPI.replaceData` |
+| Rollback, loadFromPlayer | the writes made so far (the source player's, for loadFromPlayer), before reading | `MonumentaRedisSyncAPI.replaceData` |
 | `stashPut` | the player's saves | `PlayerSessions.waitForSaves` |
-| Shutdown | every session's saves, and every other player data write | `PlayerSessions.onDisable` |
+| Shutdown | every session's writes, the lease releases, and every other player data write | `PlayerSessions.onDisable` |
 
-API writes made outside a session's saves (location setters, stash writes, offline edits) are
-tracked separately (`trackWrite`), for shutdown only.
+The location setters (`setPlayerLocationOnWorld`, `setPlayerWorldAndLocationOnShard`) are session
+writes, in order with the saves, which write positions to the same hash. A Player without a live
+session here (failed, ended, another connection's, or a fake player) is refused. Other API writes
+(stash writes, offline edits) are tracked separately (`trackOtherWrite`), for shutdown only.
 
 ### Keeping the advancements history aligned
 
@@ -234,6 +275,11 @@ their own, before a datapack reload. Pushing that would leave an advancements en
 matching entry on the other lists, and every index into the history after it would pair the
 wrong saves. So the session remembers that the newest advancements entry is unpaired. Further
 lone advancements saves replace it, and so does the next full save's, which pairs it again.
+
+A datapack reload loads advancements again right after that lone save. They come from the session,
+not redis: it keeps a copy of the advancements it last saved (or loaded, before its first save).
+That is what the server held just before the reload, even if the save has not committed yet, or
+failed.
 
 ### Stats
 
@@ -249,15 +295,15 @@ counts from what it loaded.
 The stats events carry only a UUID (taken from the stats file name), not a `Player`:
 
 - **Loading.** The server loads stats while constructing the player, just before loading
-  advancements, so there is no session or `Player` yet. If a login is expected for the UUID, the
-  stats are held until the advancement load, where the new kept session takes them. A kept session
-  with nothing to take (loading or parsing failed, or no stats load came first) fails as it starts.
-  Otherwise the player would play with whatever stats the server loaded instead, and those would
-  overwrite the 64-bit values in redis. A stats load with no login expected is another plugin
-  reading an offline player's stats, or a fake player. Neither is supported: it gets nothing from
-  redis, so the server falls back to its own stats file. A read that comes while a login is
-  expected cannot be told apart from the login's own load: it is served and held, and the login's
-  load then replaces it.
+  advancements, so there is no session or `Player` yet. The stats parsed at pre-login are kept
+  with the pending login, and the stats load hands their 32-bit JSON to the server; the session
+  takes the `PlayerStats` when it starts. A login whose stats load never came is refused as its
+  session starts, since the player would otherwise play with whatever stats the server loaded
+  instead, and those would overwrite the 64-bit values in redis. A stats load with no pending
+  login is another plugin reading an offline player's stats, or a fake player. Neither is
+  supported: it gets nothing from redis, so the server falls back to its own stats file. A read
+  that comes while a login is pending cannot be told apart from the login's own load, and gets
+  the same JSON.
 - **Saving.** A full save fires the stats save between the playerdata and advancements saves,
   for a player online here: the server saves a player before removing them, even when they quit.
   The playerdata save marks the session when it pushes, and the stats save pushes only if that
@@ -275,19 +321,9 @@ treated as a delta: `Player#setStatistic(stat, 0)` on a stat at or past 2^30 sub
 server held rather than resetting the 64-bit value, and spigot.yml's `forced-stats` counts as
 progress.
 
-A player with no stats in redis loads the server's own stats file if one exists, and their first
-save copies it into redis. Those files were per shard, so only the stats from the first shard the
-player joins are kept; merging every shard's files into redis beforehand is up to the operator.
-Restoring a save that has no stats (one from before stats were stored in redis: a stash, a
-rollback past the start of the stats list, or an offline edit without stats) pushes the player's
-current stats again, so the stats list stays aligned with the others. For a handoff that is the
-stats head after the player's final save (the `D` op of the fenced write), so nothing they did
-before leaving is lost.
-
-This plugin's jar carries the stats event classes to compile against, so whether the server has
-them can't be told by looking them up: at startup the plugin checks that the class it sees is not
-its own copy, and refuses to enable if it is. Otherwise no stats load would ever fire, and every
-login would fail as it starts.
+A stash made before stats were stored in redis has none. Loading one keeps the player's current
+stats: the newest entry of the stats list, from their final save, is pushed again (the `D` op of the
+fenced write), so the lists stay aligned.
 
 ## Session leases
 
@@ -303,36 +339,43 @@ stateDiagram-v2
     held --> held: heartbeat or fenced save: renewed, or taken again if missing and no other session saved since
     held --> lost: another session holds it, or saved since
     lost --> [*]: session failed and kicked, nothing more written
-    held --> [*]: session ended, saves committed: released
+    held --> [*]: session ended: released, after its writes
     held --> [*]: shard stops renewing (crash, hang): expires after 90s
 ```
 
 - **Taken** at pre-login (HIGHEST), after the wait for a previous session here (LOWEST), whose
-  release it may be waiting on. `SET NX` and a `GET` of the holder run in one MULTI, retried with
+  release it may be waiting on. `SET NX` and a `GET` of the holder run in one script, which also
+  reads the login's data if the lease is now this login's (see What a login reads), retried with
   backoff for up to 20 seconds, which stays under Velocity's 30 second read timeout for a backend
-  login. A login refused afterwards (MONITOR) releases it; the token is handed from one handler
-  to the other through a thread-local, as both run on the same pre-login thread.
+  login. A login refused afterwards releases it at MONITOR, finding its pending login by the
+  event object.
 - **Renewed** every 10 seconds (200 ticks) by one script per shard, from the main thread, covering
   every session and pending login there, so the cost scales with shards, not players. Counting in
   ticks means a shard whose main thread stops (a crash, a hang) stops renewing, and its leases
   expire after 90 seconds; a shard that is only slow keeps them unless it stays under about 2 TPS
   for the whole TTL. Every save extends the lease too. A lease the heartbeat finds held by someone
   else means this session has been replaced: it is failed and kicked. The heartbeat takes a missing
-  lease again only for a session still playing; for an ended session or a pending login it only
-  extends one that exists, since an ended session's lease may have been released a moment before.
+  lease again for a session, but for a pending login, which may never load, it only extends one that
+  exists.
 - **Fenced.** Every save, and a handoff's replacement, is one script that writes only if the
   session's token holds the lease, or the lease is missing and the last writer
   (`<domain>:session:<uuid>:writer`) is this session or nobody (then it takes it again). The
   script records the writer. A session whose shard hung past the TTL, while the player logged in
   elsewhere, therefore writes nothing when it resumes, even if the other session has already
   left and released the lease: the script fails with `LEASE_LOST`, and the session is kicked.
-- **Released** once the session has ended and every write it made has committed, so whoever takes
-  it next finds them all. At shutdown, the leases of sessions whose saves committed are released;
-  any others are left to expire. A plugin reload releases leases this shard holds for players it
-  finds online.
+- **Released** as the session ends, by a script sent behind every write it made, on the same
+  connection, so redis runs it after them and whoever takes the lease next finds them all. It
+  does not wait for those writes to be acknowledged. Once it is sent the session writes nothing
+  more, as a write could take the lease again (its token is the last writer). Shutdown releases
+  every session's lease the same way, behind its writes, and every pending login's.
 - **Missing** (redis restarted, a moderator cleared it) is not an error: the holder's next save or
   heartbeat takes it again, unless someone else has taken it or saved the player meanwhile.
 - **Offline edits** are refused while a lease exists, since the player is then online somewhere.
+
+Lettuce resends commands not acknowledged when it reconnects, in order. A final save resent after
+its release had already run takes the lease again and pushes the same save a second time, then
+the resent release frees it. If another session took the lease in between, the resent save fails
+with `LEASE_LOST`.
 
 `/sessionlease <player> [clear]` shows the holder and its remaining time, or deletes it.
 
@@ -368,12 +411,10 @@ sequenceDiagram
     Note over X: "Reconfiguring...", keepalives every second
     X-->>H: server connection closed
     H->>R: PlayerQuitEvent, final save (fenced, with the return location)
-    R-->>H: committed
-    H->>R: release the lease
+    H->>R: release the lease (redis runs it after the save)
     X->>R: poll until the lease is released
     X->>T: connect
-    T->>R: pre-login: take the lease
-    T->>R: load the final save
+    T->>R: pre-login: take the lease and read the final save, in one script
     T-->>X: configuration done, client in play on the target
 ```
 
@@ -392,7 +433,10 @@ throws. A transfer the proxy accepts and then cannot complete fires no fail even
 comes back as a new login. `isPlayerTransferring` is `getDeparture(player) != null`. Paper logs a
 deprecation warning for every listener registered for these events.
 
-### Data handoffs
+### Data handoffs: stash get, rollback and loadFromPlayer
+
+These replace the data of a player who is online. The proxy reconnects the player to the shard they
+are on, and the replacement is written in between, so they come back with it as an ordinary login.
 
 ```mermaid
 sequenceDiagram
@@ -406,11 +450,11 @@ sequenceDiagram
     X->>X: detach, client into configuration
     X-->>H: server connection closed
     H->>R: PlayerQuitEvent, final save (fenced)
-    H->>R: once committed: push the replacement (fenced)
-    H->>R: once committed: release the lease
+    H->>R: push the replacement (fenced), after the final save
+    H->>R: release the lease, after both
     X->>R: poll until the lease is released
     X->>H: connect again
-    H->>R: pre-login takes the lease, loads the replacement
+    H->>R: pre-login: take the lease and read the replacement, in one script
 ```
 
 The replacement is read first, while the player plays on, so a missing stash or a rollback past
@@ -500,20 +544,18 @@ This plugin is not a way to change offline players' data. `getOfflinePlayerData`
 DataFixer (`/monumenta redissync upgradeallplayers`), run during maintenance with no players
 online.
 
-The write still guards against what it can see. It is refused while the player holds a lease
-(online somewhere), has a session here, or has a login under way here, and a login here waits for
-a write in flight: the write's claim (`PlayerSessions.claimOfflineWrite`) and pre-login's
-expectation are taken under the same monitor. The write is a Lua script that pushes only if the
-newest history entry is still the one the edit was read from, so it never buries a save made
-since.
+An edit is never written over newer data. The script that writes it first checks that the player has
+no session lease (they are not online or logging in anywhere), and that their newest save is still
+the one the edit was read from. Otherwise it writes nothing, and `saveOfflinePlayerData` returns
+false.
 
 ## Threads
 
 | Thread | Runs |
 |---|---|
-| Async pre-login | waiting for the previous session, taking the lease, waiting for offline writes, expecting the login |
+| Async pre-login | waiting for the previous session, taking the lease and reading and parsing the login's data |
 | Main | load and save events, join, close handling, session state, departures and their timeouts, the lease heartbeat |
-| Redis callbacks | completing tracked saves; writing a replacement and releasing a lease once saves commit; scheduling anything else onto the main thread (`PlayerSessions.runOnMainThread`) |
+| Redis callbacks | completing tracked writes; scheduling anything else onto the main thread (`PlayerSessions.runOnMainThread`) |
 | Proxy event loops and scheduler | the detach (client event loop), keepalives, lease polling, connecting |
 
 The close event can fire on any thread, and is handled on the main thread.
@@ -560,6 +602,6 @@ for a new version, run `javap -c` on the paperweight-mapped server jar (under
   player, sleeps 100ms, and only then disables plugins. No close events arrive, because the
   network has already stopped, so `onDisable` waits on every registered session.
 - **Datapack reload.** `reloadResources` saves each player's advancements on their own, reloads
-  them (firing the advancement load again), then fires ServerResourcesReloadedEvent. The plugin
+  them (firing the advancement load again, which takes the saved JSON from the session), then fires ServerResourcesReloadedEvent. The plugin
   makes a full save at that event, which pairs the lone advancements entry. Stats are not
   touched.

@@ -139,9 +139,7 @@ dependencies {
 
 Player data lives in redis as per-player history lists, newest first: playerdata (NBT),
 advancements, scores, stats, plugin data, content, and a history line naming who saved it. Each
-save pushes one entry onto every list. For players who played before stats were stored in redis,
-the stats history is shorter than the others, since it starts at their first save after that. Its
-entries still line up with the newest entries of the other lists. Position and world are kept per shard in a hash. How it all
+save pushes one entry onto every list. Position and world are kept per shard in a hash. How it all
 works, including the proxy's part, is described in [ARCHITECTURE.md](ARCHITECTURE.md); this
 section is what other plugins can rely on.
 
@@ -161,7 +159,15 @@ section is what other plugins can rely on.
 - **Only the `Player` object of the current connection counts.** A plugin holding one from an
   earlier connection cannot save its state over the current one. `sendPlayer` through one, or
   through a `Player` that has left the game, logs a warning and does nothing else. Stash get, rollback and loadFromPlayer throw for it.
-- **Fake players** (NPC plugins) load as usual but are never saved, since they are not logins.
+  `setPlayerLocationOnWorld` and `setPlayerWorldAndLocationOnShard` return a failed future for it.
+- **Locations set through the API** are written as part of the player's session here: in order
+  with their saves, so one set just before a transfer is what the target loads, and not at all
+  once another session holds the lease. A player without a live session here is refused.
+- **The main thread never waits for redis during a login.** Everything the login loads is read
+  with the lease at pre-login.
+- **`Player#loadData` does nothing.** A player's data loads once, as they log in.
+- **Fake players** (NPC plugins, offline inventory views) load nothing from redis and are never
+  saved, since they are not logins.
 - **A failed load** refuses or kicks the player, and nothing they do is saved. They can log in
   again once whatever broke is fixed. A player online without a session, such as after a plugin
   reload, is kicked, since nothing of theirs would be saved.
@@ -208,24 +214,21 @@ section is what other plugins can rely on.
   rollback index counts back from the newest save made before the call. `playerrollback` can be
   run from the console.
 - **Offline edits** (`getOfflinePlayerData`, then `saveOfflinePlayerData`) are refused, returning
-  false, if the player is online anywhere (holds a lease), is logging in here, or has saved since
-  the data was read. A login here waits for an offline edit in flight.
+  false, if the player is online or logging in anywhere (holds a lease), or has saved since the
+  data was read.
 - **Stats** are stored in redis as 64-bit values, though the server only holds ints. A login gives
   the server each stat wrapped below 2^30 (time_since stats are clamped instead), and each save
   adds what the server counted since. So the server, and `Player#getStatistic`, see wrapped values;
-  the real ones are in redis. A player with no stats in redis loads the server's own stats file if
-  one exists, and their first save copies it into redis. Those files are per shard, so only the
-  stats from the first shard the player joins are kept, unless they are merged into redis
-  beforehand. Changes are counted as deltas: `Player#setStatistic` to a lower value, on a stat at
-  or past 2^30, subtracts rather than sets.
+  the real ones are in redis. Changes are counted as deltas: `Player#setStatistic` to a lower value,
+  on a stat at or past 2^30, subtracts rather than sets.
 - **Stats of players not online here are not supported.** `OfflinePlayer#getStatistic` and
   similar get nothing from redis (the server reads its own stats file, if any), and changes
   (`OfflinePlayer#incrementStatistic` and similar) are discarded and logged with a stack trace
   naming the responsible plugin; the caller itself sees no error.
-- **Restoring data from before stats were saved** (a stash, rollback or offline edit with no
-  stats) keeps the player's current stats. So does a full save with no stats save in it
-  (`stats.disable-saving` in spigot.yml), or one whose stats can't be processed, which is logged:
-  the newest saved stats are pushed again, so the stats history stays lined up with the others.
+- **Loading a stash from before stats were saved** keeps the player's current stats. So does a full
+  save with no stats save in it (`stats.disable-saving` in spigot.yml), or one whose stats can't be
+  processed, which is logged: the newest saved stats are pushed again, so the stats history stays
+  lined up with the others.
 - **Other tools that write player data** must keep the stats list lined up too: anything that
   pushes onto the history lists pushes stats as well (monumenta-automation's Rust player tools do,
   from the version that reads and writes stats).
@@ -322,6 +325,8 @@ constructors and `MonumentaRedisSync.registerPlayerDataListeners`.
 | `ReconnectTest` | reconnects inside the commit window, reconnects over a connection that is still open, and overlapping or dropped logins |
 | `TransferTest` | a transfer only asks the proxy; the logout save, with the return location, is what the target loads; timeouts, including one racing the proxy |
 | `SessionLeaseTest` | taking, waiting for, renewing, fencing and releasing the session lease |
+| `LoginDataTest` | a login loads what pre-login read with its lease; offline edits after that read are refused; fake players load nothing; a datapack reload's advancements |
+| `LocationWriteTest` | locations set for a player here are fenced and in order with their saves |
 | `DataHandoffTest` | stash get, rollback and loadFromPlayer: read first, replacement pushed after the final save, timeouts |
 | `ShutdownTest` | everything in flight at shutdown commits: final saves, the saves of players still online, other API writes, a pending rollback |
 | `OfflineEditTest` | offline edits never bury newer progress |

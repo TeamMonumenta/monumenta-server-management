@@ -80,7 +80,7 @@ public class OfflineEditTest {
 		assertEquals(history, harness.redisListEntry(MonumentaRedisSyncAPI.getRedisHistoryPath(player), 0));
 	}
 
-	/** A login that arrives while an offline edit is committing waits for it, and loads it. */
+	/** A login that arrives while an offline edit is committing loads it: redis runs the edit before the login's read, as both go over one connection. */
 	@Test
 	void loginDuringAnOfflineEditLoadsTheEdit(RedisSyncTestHarness harness) throws Exception {
 		UUID uuid = savedPlayerWithProgress(harness, 3);
@@ -93,26 +93,29 @@ public class OfflineEditTest {
 	}
 
 	/**
-	 * A login let through pre-login may still load, so offline edits are refused until it does, or
-	 * until it would have expired, as one that drops before loading leaves nothing else behind.
+	 * A login let through pre-login holds the lease, so offline edits are refused until it loads,
+	 * or until the heartbeat finds it expired and releases the lease, as one that drops before
+	 * loading leaves nothing else behind.
 	 */
 	@Test
 	void abandonedLoginHoldsUpOfflineEditsOnlyUntilItExpires(RedisSyncTestHarness harness) throws Exception {
 		UUID uuid = savedPlayerWithProgress(harness, 3);
-		PlayerSessions.setExpectedLoginTimeoutMillis(2000);
+		PlayerSessions.setPendingLoginTimeoutMillis(2000);
 		assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.preLogin(harness.newPlayer("Tester")));
 		RedisPlayerData edit = MonumentaRedisSyncAPI.getOfflinePlayerData(uuid).get();
 		setProgress(edit, 66);
 		assertFalse(MonumentaRedisSyncAPI.saveOfflinePlayerData(edit).get(), "refused while the login may still load");
 
 		Thread.sleep(2500);
+		harness.tick((int) SessionLease.HEARTBEAT_TICKS);
+		harness.awaitWithTicks("lease released", () -> harness.leaseHolder(uuid) == null);
 		assertTrue(MonumentaRedisSyncAPI.saveOfflinePlayerData(edit).get(), "allowed once it has expired");
 		assertEquals(66, harness.progress(harness.join("Tester")));
 	}
 
 	/**
-	 * An edit that leaves out stats (as data from before stats were saved does) keeps the player's
-	 * current stats, which are pushed again so the stats history stays lined up with the others.
+	 * An edit that leaves out stats keeps the player's current stats, which are pushed again so the
+	 * stats history stays lined up with the others.
 	 */
 	@Test
 	void offlineEditWithoutStatsKeepsTheCurrentStats(RedisSyncTestHarness harness) throws Exception {

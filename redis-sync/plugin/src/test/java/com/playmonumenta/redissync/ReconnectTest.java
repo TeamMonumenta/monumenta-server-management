@@ -57,7 +57,7 @@ public class ReconnectTest {
 		} else {
 			harness.disconnect(first);
 		}
-		assertTrue(PlayerSessions.hasPendingSaves(first), "the final save is still in flight");
+		assertTrue(PlayerSessions.hasPendingWrites(first), "the final save is still in flight");
 
 		assertEquals(7, harness.progress(harness.join("Tester")));
 		assertEquals(7, committedAtPreLogin.get(), "the final save had committed before the login was let through");
@@ -150,25 +150,38 @@ public class ReconnectTest {
 		assertEquals(1, harness.redisListLength(MonumentaRedisSyncAPI.getRedisDataPath(saved)));
 	}
 
-	/** A second login while the first holds the session lease is refused at pre-login, and leaves the first alone */
+	/** A login that drops between pre-login and loading fires no close event; the next one takes its lease over rather than waiting for it to expire */
 	@Test
-	void secondOverlappingLoginIsRefusedAtPreLogin(RedisSyncTestHarness harness) throws Exception {
-		TestPlayer first = harness.newPlayer("Tester");
-		TestPlayer second = harness.newPlayer("Tester");
-		assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.preLogin(first));
-		assertNotEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.preLogin(second));
-		assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.completeLogin(first));
+	void loginDroppedBeforeItLoadsDoesNotHoldUpTheNextOne(RedisSyncTestHarness harness) throws Exception {
+		harness.savedAndLeft("Tester", 3);
+		assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.preLogin(harness.newPlayer("Tester")));
+
+		TestPlayer next = harness.join("Tester");
+		assertEquals(3, harness.progress(next));
+		harness.setProgress(next, 4);
+		harness.disconnect(next);
+		assertEquals(4, harness.progress(harness.join("Tester")), "and saves");
+	}
+
+	/** A login that loads after its pending login has expired is refused before it is in the game */
+	@Test
+	void loginThatLoadsWithNoPendingLoginIsRefused(RedisSyncTestHarness harness) throws Exception {
+		harness.savedAndLeft("Tester", 3);
+		PlayerSessions.setPendingLoginTimeoutMillis(50);
+		TestPlayer late = harness.newPlayer("Tester");
+		assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.preLogin(late));
+		Thread.sleep(100);
+		assertNotEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.completeLogin(late));
 		harness.tick();
-		harness.setProgress(first, 6);
-		harness.disconnect(first);
-		assertEquals(6, harness.progress(harness.join("Tester")), "the first connection saved and released the lease");
+
+		PlayerSessions.setPendingLoginTimeoutMillis(60_000);
+		assertEquals(3, harness.progress(harness.join("Tester")));
 	}
 
 	/*
-	 * Two connections for one account that both get through pre-login before either loads. The
-	 * session lease prevents it, so the tests below delete the first's lease to get there, as if it
-	 * had vanished. Pre-login cannot tell which later load belongs to which, and the close event
-	 * carries only a UUID.
+	 * Two connections for one account that both get through pre-login before either loads. Whichever
+	 * loads first takes the newer pending login, as nothing tells which load belongs to which, and
+	 * the close event carries only a UUID.
 	 */
 
 	/** The second to load is refused, and that must leave the first alone */
@@ -177,7 +190,6 @@ public class ReconnectTest {
 		TestPlayer first = harness.newPlayer("Tester");
 		TestPlayer second = harness.newPlayer("Tester");
 		assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.preLogin(first));
-		harness.redisDelete(SessionLease.key(first.getUniqueId()));
 		assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.preLogin(second));
 		assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.completeLogin(first));
 		harness.tick();
@@ -201,7 +213,6 @@ public class ReconnectTest {
 		TestPlayer first = harness.newPlayer("Tester");
 		TestPlayer second = harness.newPlayer("Tester");
 		assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.preLogin(first));
-		harness.redisDelete(SessionLease.key(first.getUniqueId()));
 		assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.preLogin(second));
 		assertTrue(harness.verifyLogin(first));
 		assertFalse(harness.verifyLogin(second), "the second is refused");
@@ -222,7 +233,6 @@ public class ReconnectTest {
 		TestPlayer first = harness.newPlayer("Tester");
 		TestPlayer second = harness.newPlayer("Tester");
 		assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.preLogin(first));
-		harness.redisDelete(SessionLease.key(first.getUniqueId()));
 		assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.preLogin(second));
 		assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.completeLogin(first));
 		harness.tick();
@@ -247,7 +257,6 @@ public class ReconnectTest {
 		TestPlayer first = harness.newPlayer("Tester");
 		TestPlayer second = harness.newPlayer("Tester");
 		assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.preLogin(first));
-		harness.redisDelete(SessionLease.key(first.getUniqueId()));
 		assertEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.preLogin(second));
 		assertTrue(harness.verifyLogin(first));
 		harness.tick();

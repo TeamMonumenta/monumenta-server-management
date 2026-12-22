@@ -428,7 +428,7 @@ public class MonumentaRedisSyncAPI {
 				}
 
 				/* Write them to the stash atomically as bytes */
-				PlayerSessions.trackWrite(RedisAPI.multiStringBytes(conn -> {
+				PlayerSessions.trackOtherWrite(RedisAPI.multiStringBytes(conn -> {
 					conn.hset(getStashPath(), saveName + "-data", data);
 					conn.hset(getStashPath(), saveName + "-advancements", advance);
 					conn.hset(getStashPath(), saveName + "-scores", score);
@@ -504,7 +504,7 @@ public class MonumentaRedisSyncAPI {
 			byte[] plugin = readResult.get(3);
 			byte[] content = Objects.requireNonNullElse(readResult.get(4), DEFAULT_CONTENT_BYTES);
 			byte[] history = readResult.get(5);
-			/* Stats are optional: older saves and stashes don't have them, and then the player keeps their current stats */
+			/* Stashes from before stats were stored in redis have none, and then the player keeps their current stats */
 			byte[] stats = readResult.get(6);
 			if (data == null || advance == null || score == null || plugin == null || history == null) {
 				MMLog.warning("No " + what + " to load for player '" + to.getName() + "'");
@@ -690,7 +690,7 @@ public class MonumentaRedisSyncAPI {
 
 	/** Rolls a player back to the save {@code index} back from their newest, counting every save made before this call */
 	public static void playerRollback(CommandSender moderator, Player player, int index) throws Exception {
-		replaceData(player, moderator, "rollback data", PlayerSessions.savesCommitted(player), conn -> {
+		replaceData(player, moderator, "rollback data", PlayerSessions.writesCommitted(player), conn -> {
 			conn.lindex(getRedisDataPath(player), index);
 			conn.lindex(getRedisAdvancementsPath(player), index);
 			conn.lindex(getRedisScoresPath(player), index);
@@ -705,7 +705,7 @@ public class MonumentaRedisSyncAPI {
 
 	public static void playerLoadFromPlayer(Player loadTo, Player loadFrom, int index) throws Exception {
 		/* Once loadFrom's saves have committed, so the copy is of their newest data */
-		replaceData(loadTo, loadTo, "data", PlayerSessions.savesCommitted(loadFrom), conn -> {
+		replaceData(loadTo, loadTo, "data", PlayerSessions.writesCommitted(loadFrom), conn -> {
 			conn.lindex(getRedisDataPath(loadFrom), index);
 			conn.lindex(getRedisAdvancementsPath(loadFrom), index);
 			conn.lindex(getRedisScoresPath(loadFrom), index);
@@ -718,7 +718,7 @@ public class MonumentaRedisSyncAPI {
 	}
 
 	/**
-	 * Sets a player's location on a given world.
+	 * Sets a player's location on a given world of this shard. Main thread only.
 	 *
 	 * @param player    the player whose location to set
 	 * @param worldName the name of the world
@@ -726,64 +726,15 @@ public class MonumentaRedisSyncAPI {
 	 * @param yaw       the yaw the player should be set to
 	 * @param pitch     the pitch the player should be set to
 	 *
-	 * @return a completable future which is completed when the saving has finished
+	 * @return a future completed once the location is saved, or failed if it was not: the player has no
+	 *         live session here for this connection, or another session has taken over their data
 	 */
 	public static CompletableFuture<Void> setPlayerLocationOnWorld(Player player, String worldName, Vector loc, double yaw, double pitch) {
-		if (BukkitConfigAPI.getSavingDisabled()) {
-			/* No data saved, no data loaded */
-			return CompletableFuture.completedFuture(null);
-		}
-
-		CompletableFuture<Void> future = new CompletableFuture<>();
-
-		String shardDataPath = getRedisPerShardDataPath(player);
-		String worldKey = getRedisPerShardDataWorldKey(worldName);
-		// Also update the local sharddata cache
-		Map<String, String> shardDataMap = PlayerSessions.getShardData(player.getUniqueId());
-		JsonObject worldShardDataJson;
-		if (shardDataMap == null) {
-			worldShardDataJson = new JsonObject();
-		} else {
-			String worldShardData = shardDataMap.get(worldKey);
-			if (worldShardData == null) {
-				worldShardDataJson = new JsonObject();
-			} else {
-				worldShardDataJson = new Gson().fromJson(worldShardData, JsonObject.class);
-			}
-		}
-
-		JsonArray pos = new JsonArray();
-		pos.add(loc.getX());
-		pos.add(loc.getY());
-		pos.add(loc.getZ());
-		worldShardDataJson.add("Pos", pos);
-
-		JsonArray rotation = new JsonArray();
-		rotation.add(yaw);
-		rotation.add(pitch);
-		worldShardDataJson.add("Rotation", rotation);
-
-		String worldShardDataStr = worldShardDataJson.toString();
-
-		if (shardDataMap != null) {
-			shardDataMap.put(worldKey, worldShardDataStr);
-		}
-
-		PlayerSessions.trackWrite(RedisAPI.multi(commands -> {
-			commands.hset(shardDataPath, worldKey, worldShardDataStr);
-		})).whenComplete((unused, ex2) -> {
-			if (ex2 != null) {
-				MMLog.severe("Failed to save player data for player=" + player.getName(), ex2);
-				future.completeExceptionally(ex2);
-				return;
-			}
-			future.complete(null);
-		});
-		return future;
+		return setPlayerLocation(player, null, worldName, loc, yaw, pitch);
 	}
 
 	/**
-	 * Sets a player's world and location on a different shard.
+	 * Sets a player's world and location on a different shard. Main thread only.
 	 *
 	 * @param player    the player whose location to set
 	 * @param shard     the shard that the world is on
@@ -792,66 +743,63 @@ public class MonumentaRedisSyncAPI {
 	 * @param yaw       the yaw the player should be set to
 	 * @param pitch     the pitch the player should be set to
 	 *
-	 * @return a completable future which is completed when the saving has finished
+	 * @return a future completed once the location is saved, or failed if it was not: the player has no
+	 *         live session here for this connection, or another session has taken over their data
 	 */
 	public static CompletableFuture<Void> setPlayerWorldAndLocationOnShard(Player player, String shard, String worldName, Vector loc, double yaw, double pitch) {
+		return setPlayerLocation(player, shard, worldName, loc, yaw, pitch);
+	}
+
+	/*
+	 * Written as part of the player's session here, in order with its saves, which write positions to
+	 * the same hash. Refused for a Player without a live session here (another connection's, a fake
+	 * player's). Main thread only, as it changes the session's copy of the shard data.
+	 */
+	private static CompletableFuture<Void> setPlayerLocation(Player player, @Nullable String shard, String worldName, Vector loc, double yaw, double pitch) {
 		if (BukkitConfigAPI.getSavingDisabled()) {
-			/* No data saved, no data loaded */
 			return CompletableFuture.completedFuture(null);
 		}
-
-		CompletableFuture<Void> future = PlayerSessions.trackWrite(new CompletableFuture<>());
+		PlayerSession session = PlayerSessions.currentSession(player);
+		if (session == null || !session.isLive() || session.getLeaseToken() == null) {
+			MMLog.warning("Refusing to set the location of player=" + player.getName() + " on world " + worldName + ": they have no live session here for this connection");
+			return CompletableFuture.failedFuture(new IllegalStateException("player=" + player.getName() + " has no live session here"));
+		}
 
 		String shardDataPath = getRedisPerShardDataPath(player);
-		RedisFuture<String> shardDataFuture;
 		String worldKey = getRedisPerShardDataWorldKey(worldName);
-		try (RedisAPI.BorrowedCommands<String, String> commands = RedisAPI.borrow()) {
-			shardDataFuture = commands.hget(shardDataPath, worldKey);
+		Map<String, String> shardData = session.getShardData();
+		String worldShardData = worldShardDataWithLocation(shardData.get(worldKey), loc, yaw, pitch);
+		shardData.put(worldKey, worldShardData);
+		SessionLease.FencedWrite write = new SessionLease.FencedWrite().hset(shardDataPath, worldKey, worldShardData);
+		if (shard != null) {
+			String overallShardData = overallShardData(worldName);
+			shardData.put(shard, overallShardData);
+			write.hset(shardDataPath, shard, overallShardData);
 		}
-		shardDataFuture.toCompletableFuture().whenComplete((worldShardData, ex) -> {
-			if (ex != null) {
-				MMLog.severe("Failed to set location on other shard for player=" + player.getName(), ex);
-				future.completeExceptionally(ex);
-				return;
-			}
+		return session.write(write, "Failed to set the location of player=" + player.getName() + " on world " + worldName).thenApply(ignored -> null);
+	}
 
-			final JsonObject worldShardDataJson;
-			if (worldShardData == null || worldShardData.isEmpty()) {
-				MMLog.trace("No world shard data for player '" + player.getName() + "', using default");
-				worldShardDataJson = new JsonObject();
-			} else {
-				MMLog.trace("Found world shard data for player '" + player.getName() + "': '" + worldShardData + "'");
-				worldShardDataJson = new Gson().fromJson(worldShardData, JsonObject.class);
-			}
+	/* A world's shard data (null or empty if there is none) with this location in it */
+	private static String worldShardDataWithLocation(@Nullable String worldShardData, Vector loc, double yaw, double pitch) {
+		JsonObject json = worldShardData == null || worldShardData.isEmpty() ? new JsonObject() : new Gson().fromJson(worldShardData, JsonObject.class);
+		JsonArray pos = new JsonArray();
+		pos.add(loc.getX());
+		pos.add(loc.getY());
+		pos.add(loc.getZ());
+		json.add("Pos", pos);
 
-			JsonArray pos = new JsonArray();
-			pos.add(loc.getX());
-			pos.add(loc.getY());
-			pos.add(loc.getZ());
-			worldShardDataJson.add("Pos", pos);
+		JsonArray rotation = new JsonArray();
+		rotation.add(yaw);
+		rotation.add(pitch);
+		json.add("Rotation", rotation);
+		return json.toString();
+	}
 
-			JsonArray rotation = new JsonArray();
-			rotation.add(yaw);
-			rotation.add(pitch);
-			worldShardDataJson.add("Rotation", rotation);
-
-			JsonObject newShardData = new JsonObject();
-			newShardData.addProperty("World", worldName);
-			String overallShardDataStr = new Gson().toJson(newShardData);
-
-			RedisAPI.multi(commands -> {
-				commands.hset(shardDataPath, worldKey, worldShardDataJson.toString());
-				commands.hset(shardDataPath, shard, overallShardDataStr);
-			}).whenComplete((unused, ex2) -> {
-				if (ex2 != null) {
-					MMLog.severe("Failed to save player data for player=" + player.getName(), ex2);
-					future.completeExceptionally(ex2);
-					return;
-				}
-				future.complete(null);
-			});
-		});
-		return future;
+	/* A shard's overall shard data: the world to join it in */
+	private static String overallShardData(String worldName) {
+		JsonObject json = new JsonObject();
+		json.addProperty("World", worldName);
+		return new Gson().toJson(json);
 	}
 
 	public static String getRedisDataPath(Player player) {
@@ -1410,10 +1358,10 @@ public class MonumentaRedisSyncAPI {
 	/**
 	 * Writes back data read with {@link #getOfflinePlayerData}, as the player's newest save.
 	 *
-	 * <p>Refused (the future returns false) if the player is on this shard or logging in to it, or
-	 * if they (or another offline write) have saved since the data was read: writing then would bury
-	 * that newer data under the older copy. Data not read from redis is only checked for the
-	 * player being here.
+	 * <p>Refused (the future returns false) if the player holds a session lease (they are online or
+	 * logging in anywhere), or if they (or another offline write) have saved since the data was read:
+	 * writing then would bury that newer data under the older copy. Data not read from redis is only
+	 * checked for the lease.
 	 *
 	 * <p>Future returns true if successfully committed, false if not
 	 */
@@ -1425,13 +1373,7 @@ public class MonumentaRedisSyncAPI {
 		String mode = !data.mWasRead ? "any" : data.mReadHistory == null ? "none" : "is";
 		byte[] expected = (data.mReadHistory == null ? "" : data.mReadHistory).getBytes(StandardCharsets.UTF_8);
 
-		/* The claim keeps a login from loading until this completes */
 		CompletableFuture<Boolean> result = new CompletableFuture<>();
-		if (!PlayerSessions.claimOfflineWrite(uuid, result)) {
-			MMLog.warning("Refusing offline data write for uuid=" + uuid + ": they are on, logging in to or just leaving this shard, or another offline write for them is under way");
-			result.complete(false);
-			return result;
-		}
 		try {
 			RedisFuture<Long> written;
 			try (RedisAPI.BorrowedCommands<String, byte[]> conn = RedisAPI.borrowStringBytes()) {
@@ -1461,7 +1403,7 @@ public class MonumentaRedisSyncAPI {
 			result.complete(false);
 			throw ex;
 		}
-		return PlayerSessions.trackWrite(result);
+		return PlayerSessions.trackOtherWrite(result);
 	}
 
 	/**
