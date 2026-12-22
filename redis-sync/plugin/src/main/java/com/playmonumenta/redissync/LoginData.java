@@ -38,12 +38,12 @@ record LoginData(
 	}
 
 	/*
-	 * Reads keys(), which follow KEYS[1] (the lease), into the table `read`: the head of each list,
+	 * Reads keys(), which follow KEYS[1] and KEYS[2] (the lease and its last writer), into the table `read`: the head of each list,
 	 * false if it is empty (a nil would cut the reply short), then the hash, flat.
 	 */
 	static final String READ_LUA = """
 		local read = {}
-		for i = 2, #KEYS - 1 do read[#read + 1] = redis.call('LINDEX', KEYS[i], 0) end
+		for i = 3, #KEYS - 1 do read[#read + 1] = redis.call('LINDEX', KEYS[i], 0) end
 		read[#read + 1] = redis.call('HGETALL', KEYS[#KEYS])
 		""";
 
