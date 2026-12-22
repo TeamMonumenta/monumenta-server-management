@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -1332,6 +1333,72 @@ public class MonumentaRedisSyncAPI {
 		}
 
 		return future;
+	}
+
+	/**
+	 * Gets a map of all of a player's saved stats, with keys like "minecraft:custom/minecraft:play_time".
+	 * Empty if the player has no saved stats.
+	 * <p>
+	 * Always pulled from the most recent redis save, on an async thread. If the player is online, whatever they did
+	 * since that save is not included.
+	 * <p>
+	 * The return future will always complete on the main thread with either results or an exception.
+	 */
+	public static CompletableFuture<Map<String, Long>> getPlayerStats(UUID uuid) {
+		CompletableFuture<Map<String, Long>> future = new CompletableFuture<>();
+		Plugin mrs = DataEventListener.getPlugin();
+
+		try (RedisAPI.BorrowedCommands<String, String> conn = RedisAPI.borrow()) {
+			conn.lindex(getRedisStatsPath(uuid), 0)
+				.thenApply(
+					(statsData) -> {
+						Map<String, Long> stats = new HashMap<>();
+
+						if (statsData == null) {
+							MMLog.warning("No stats data for user with an id of " + uuid);
+							return stats;
+						}
+						JsonObject root = new Gson().fromJson(statsData, JsonObject.class);
+						JsonObject statsElement = root.getAsJsonObject("stats");
+						if (statsElement == null) {
+							return stats;
+						}
+
+						for (Map.Entry<String, JsonElement> entry : statsElement.getAsJsonObject().entrySet()) {
+							JsonElement wrapper = entry.getValue();
+							for (Map.Entry<String, JsonElement> subEntry : wrapper.getAsJsonObject().entrySet()) {
+								JsonElement value = subEntry.getValue();
+								if (value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber()) {
+									stats.put(entry.getKey() + "/" + subEntry.getKey(), value.getAsJsonPrimitive().getAsLong());
+								}
+							}
+						}
+
+						return stats;
+					})
+				.whenComplete((statsMap, ex) -> Bukkit.getScheduler().runTask(mrs, () -> {
+					if (ex != null) {
+						future.completeExceptionally(ex);
+					} else {
+						future.complete(statsMap);
+					}
+				}));
+		}
+
+		return future;
+	}
+
+	public static CompletableFuture<Map<String, Long>> getPlayerStats(Player player) {
+		return getPlayerStats(player.getUniqueId());
+	}
+
+	/**
+	 * Gets a player's play time in ticks, as of their most recent redis save, or empty if they have none saved.
+	 * <p>
+	 * The return future will always complete on the main thread with either results or an exception.
+	 */
+	public static CompletableFuture<Optional<Long>> getPlayTime(UUID uuid) {
+		return getPlayerStats(uuid).thenApply(stats -> Optional.ofNullable(stats.get("minecraft:custom/minecraft:play_time")));
 	}
 
 	/*
