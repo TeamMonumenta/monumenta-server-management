@@ -114,8 +114,8 @@ public class OfflineEditTest {
 	}
 
 	/**
-	 * An edit that leaves out stats (as data from before stats were saved does) keeps the player's
-	 * current stats, which are pushed again so the stats history stays lined up with the others.
+	 * An edit that leaves out stats keeps the player's current stats, which are pushed again so the
+	 * stats history stays lined up with the others.
 	 */
 	@Test
 	void offlineEditWithoutStatsKeepsTheCurrentStats(RedisSyncTestHarness harness) throws Exception {

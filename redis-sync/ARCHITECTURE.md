@@ -61,7 +61,7 @@ cannot load until the logout's save is in.
 
 | Key | Holds |
 |---|---|
-| `<domain>:playerdata:<uuid>:data`, `:advancements`, `:scores`, `:stats`, `:plugins`, `:content`, `:history` | History lists, newest first. Every full save pushes one entry onto each, so index *n* of every list is the same save. For players who played before stats were stored in redis, the stats list is shorter, but its index *n* still refers to the same save as on the other lists |
+| `<domain>:playerdata:<uuid>:data`, `:advancements`, `:scores`, `:stats`, `:plugins`, `:content`, `:history` | History lists, newest first. Every full save pushes one entry onto each, so index *n* of every list is the same save. Monumenta's weekly update trims every list to its newest entry, to save memory, so a rollback can't reach past it |
 | `<domain>:playerdata:<uuid>:sharddata` | Hash: position and world per shard and world, outside the history |
 | `<domain>:session:<uuid>` | The session lease: the token of the session that may save, with a TTL |
 | `<domain>:session:<uuid>:writer` | The token of the last session that saved the player, kept an hour |
@@ -276,9 +276,9 @@ matching entry on the other lists, and every index into the history after it wou
 wrong saves. So the session remembers that the newest advancements entry is unpaired. Further
 lone advancements saves replace it, and so does the next full save's, which pairs it again.
 
-A datapack reload loads advancements again right after that lone save. The session keeps the
-JSON of the login's advancements, then of each advancements save, and the advancement load always
-takes it: it is what the server held, which is the right thing to load back even if the save
+A datapack reload loads advancements again right after that lone save. They come from the session,
+not redis: it keeps a copy of the advancements it last saved (or loaded, before its first save).
+That is what the server held just before the reload, even if the save has not committed yet, or
 failed.
 
 ### Stats
@@ -321,19 +321,9 @@ treated as a delta: `Player#setStatistic(stat, 0)` on a stat at or past 2^30 sub
 server held rather than resetting the 64-bit value, and spigot.yml's `forced-stats` counts as
 progress.
 
-A player with no stats in redis loads the server's own stats file if one exists, and their first
-save copies it into redis. Those files were per shard, so only the stats from the first shard the
-player joins are kept; merging every shard's files into redis beforehand is up to the operator.
-Restoring a save that has no stats (one from before stats were stored in redis: a stash, a
-rollback past the start of the stats list, or an offline edit without stats) pushes the player's
-current stats again, so the stats list stays aligned with the others. For a handoff that is the
-stats head after the player's final save (the `D` op of the fenced write), so nothing they did
-before leaving is lost.
-
-This plugin's jar carries the stats event classes to compile against, so whether the server has
-them can't be told by looking them up: at startup the plugin checks that the class it sees is not
-its own copy, and refuses to enable if it is. Otherwise no stats load would ever fire, and every
-login would fail as it starts.
+A stash made before stats were stored in redis has none. Loading one keeps the player's current
+stats: the newest entry of the stats list, from their final save, is pushed again (the `D` op of the
+fenced write), so the lists stay aligned.
 
 ## Session leases
 
@@ -424,8 +414,7 @@ sequenceDiagram
     H->>R: release the lease (redis runs it after the save)
     X->>R: poll until the lease is released
     X->>T: connect
-    T->>R: pre-login: take the lease
-    T->>R: load the final save
+    T->>R: pre-login: take the lease and read the final save, in one script
     T-->>X: configuration done, client in play on the target
 ```
 
@@ -444,7 +433,10 @@ throws. A transfer the proxy accepts and then cannot complete fires no fail even
 comes back as a new login. `isPlayerTransferring` is `getDeparture(player) != null`. Paper logs a
 deprecation warning for every listener registered for these events.
 
-### Data handoffs
+### Data handoffs: stash get, rollback and loadFromPlayer
+
+These replace the data of a player who is online. The proxy reconnects the player to the shard they
+are on, and the replacement is written in between, so they come back with it as an ordinary login.
 
 ```mermaid
 sequenceDiagram
@@ -462,7 +454,7 @@ sequenceDiagram
     H->>R: release the lease, after both
     X->>R: poll until the lease is released
     X->>H: connect again
-    H->>R: pre-login takes the lease, loads the replacement
+    H->>R: pre-login: take the lease and read the replacement, in one script
 ```
 
 The replacement is read first, while the player plays on, so a missing stash or a rollback past
@@ -552,9 +544,10 @@ This plugin is not a way to change offline players' data. `getOfflinePlayerData`
 DataFixer (`/monumenta redissync upgradeallplayers`), run during maintenance with no players
 online.
 
-The write still guards against what it can see. It is a Lua script that refuses while the player
-holds a lease (online or logging in anywhere), and pushes only if the newest history entry is
-still the one the edit was read from, so it never buries a save made since.
+An edit is never written over newer data. The script that writes it first checks that the player has
+no session lease (they are not online or logging in anywhere), and that their newest save is still
+the one the edit was read from. Otherwise it writes nothing, and `saveOfflinePlayerData` returns
+false.
 
 ## Threads
 

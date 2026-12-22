@@ -118,32 +118,6 @@ public class StatsTest {
 	}
 
 	/**
-	 * Before stats were stored in redis the server kept them in its own files. A player with none in
-	 * redis yet starts from the server's file, which their first save then copies into redis. Their
-	 * stats history is shorter than the others from then on, but aligned with the newest entries.
-	 */
-	@Test
-	void playerWithNoStatsInRedisStartsFromTheServersOwnFile(RedisSyncTestHarness harness) throws Exception {
-		TestPlayer saved = harness.savedAndLeft("Tester", 3);
-		harness.redisDelete(MonumentaRedisSyncAPI.getRedisStatsPath(saved));
-		JsonObject local = RedisSyncTestHarness.statsWith(CUSTOM_STATS, JUMP, 40);
-		RedisSyncTestHarness.putStat(local, CUSTOM_STATS, RedisSyncTestHarness.PROGRESS_STAT, 3);
-		harness.setLocalStatsFile(saved.getUniqueId(), local);
-
-		TestPlayer player = harness.join("Tester");
-		assertEquals(40, harness.stat(player, CUSTOM_STATS, JUMP));
-		assertEquals(3, harness.progress(player));
-		harness.incrementStat(player, CUSTOM_STATS, JUMP, 1);
-		harness.setProgress(player, 4);
-		harness.disconnect(player);
-		harness.awaitSaved(player);
-
-		assertEquals(41L, harness.savedStat(player, CUSTOM_STATS, JUMP));
-		assertEquals(List.of(4, 3), harness.savedProgressHistoryExceptStats(player));
-		assertEquals(List.of(4), harness.savedStatProgressHistory(player));
-	}
-
-	/**
 	 * CraftOfflinePlayer's stat methods load a player's stats when they are not online here, and
 	 * its setters save them right back. Neither is supported: the read gets nothing from redis (the
 	 * server falls back to its own file), and the save is discarded.

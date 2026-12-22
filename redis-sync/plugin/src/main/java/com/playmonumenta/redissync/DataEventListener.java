@@ -222,8 +222,7 @@ public class DataEventListener implements Listener {
 		if (serverStats != null) {
 			event.setJsonData(serverStats);
 		} else {
-			MMLog.warning("No stats data in redis for uuid=" + playerId + ", so the server loads its own stats file if it has one. "
-				+ "Expected for new players, and once per player when stats are first kept in redis");
+			MMLog.warning("No stats data in redis for uuid=" + playerId + ", so the server loads its own stats file if it has one. Expected for new players");
 		}
 	}
 

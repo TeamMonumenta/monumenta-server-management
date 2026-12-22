@@ -504,7 +504,7 @@ public class MonumentaRedisSyncAPI {
 			byte[] plugin = readResult.get(3);
 			byte[] content = Objects.requireNonNullElse(readResult.get(4), DEFAULT_CONTENT_BYTES);
 			byte[] history = readResult.get(5);
-			/* Stats are optional: older saves and stashes don't have them, and then the player keeps their current stats */
+			/* Stashes from before stats were stored in redis have none, and then the player keeps their current stats */
 			byte[] stats = readResult.get(6);
 			if (data == null || advance == null || score == null || plugin == null || history == null) {
 				MMLog.warning("No " + what + " to load for player '" + to.getName() + "'");

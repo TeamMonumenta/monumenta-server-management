@@ -165,35 +165,9 @@ public class DataHandoffTest {
 	}
 
 	/**
-	 * History from before stats were saved in redis has no stats to roll back to. The player keeps
-	 * their current stats, which are pushed again, so the stats history stays lined up with the
-	 * others for later rollbacks.
+	 * A stash from before stats were saved in redis keeps the player's current stats, which are pushed
+	 * again, so the stats history stays lined up with the others for later rollbacks.
 	 */
-	@Test
-	void rollbackToASaveFromBeforeStatsKeepsTheCurrentStats(RedisSyncTestHarness harness) throws Exception {
-		TestPlayer moderator = harness.join("Moderator");
-		TestPlayer first = harness.join("Tester");
-		harness.setProgress(first, 30);
-		MonumentaRedisSyncAPI.savePlayer(first);
-		harness.awaitSaved(first);
-		harness.redisDelete(MonumentaRedisSyncAPI.getRedisStatsPath(first));
-		harness.setProgress(first, 31);
-		MonumentaRedisSyncAPI.savePlayer(first);
-		harness.awaitSaved(first);
-
-		MonumentaRedisSyncAPI.playerRollback(moderator, first, 1);
-		awaitReconnectAsked(harness, first);
-		harness.disconnect(first);
-		harness.awaitWithTicks("moderator told", () -> moderator.wasTold("rolled back successfully"));
-
-		TestPlayer second = harness.join("Tester");
-		assertEquals(30, harness.progressExceptStats(second));
-		assertEquals(31, harness.statProgress(second));
-		assertEquals(List.of(30, 31, 31, 30), harness.savedProgressHistoryExceptStats(second));
-		assertEquals(List.of(31, 31, 31), harness.savedStatProgressHistory(second), "aligned with the newest entries");
-	}
-
-	/** Like rollback, a stash from before stats were saved in redis keeps the player's current stats. */
 	@Test
 	void stashFromBeforeStatsKeepsTheCurrentStats(RedisSyncTestHarness harness) throws Exception {
 		TestPlayer first = harness.join("Tester");

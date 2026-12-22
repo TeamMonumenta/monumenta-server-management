@@ -28,9 +28,7 @@ import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -121,9 +119,8 @@ import org.junit.jupiter.api.extension.ParameterResolver;
  *
  * <h2>Stats</h2>
  * The server holds stats as ints in its stats counter, which {@link TestVersionAdapter#getLiveStats}
- * stands in for: whatever the stats load provided, or its own stats file
- * ({@link #setLocalStatsFile}) if the load provided nothing. {@link #incrementStat} counts as the
- * server does, stopping at Integer.MAX_VALUE.
+ * stands in for: whatever the stats load provided, or none if it provided nothing.
+ * {@link #incrementStat} counts as the server does, stopping at Integer.MAX_VALUE.
  */
 public final class RedisSyncTestHarness implements AutoCloseable {
 	/** Long enough to cover a local redis round trip, short enough to fail fast. */
@@ -143,8 +140,6 @@ public final class RedisSyncTestHarness implements AutoCloseable {
 	/* The harness's own connection, so pausing redis or reading what it holds never queues behind the plugin */
 	private final RedisClient mControlClient;
 	private final StatefulRedisConnection<String, String> mControlConnection;
-	/* The server's own stats files, which it reads when a stats load provides nothing */
-	private final Map<UUID, JsonObject> mLocalStatsFiles = new ConcurrentHashMap<>();
 
 	/* How long a login waits for a session lease in tests */
 	public static final long ACQUIRE_WAIT_MILLIS = 200;
@@ -334,13 +329,6 @@ public final class RedisSyncTestHarness implements AutoCloseable {
 		return saved == null ? null : statIn(JsonParser.parseString(saved).getAsJsonObject(), namespace, stat);
 	}
 
-	/** Stats JSON holding just the given stat, as the server would write it */
-	public static JsonObject statsWith(String namespace, String stat, long value) {
-		JsonObject stats = TestVersionAdapter.emptyStats();
-		putStat(stats, namespace, stat, value);
-		return stats;
-	}
-
 	public static @Nullable Long statIn(JsonObject statsJson, String namespace, String stat) {
 		JsonElement stats = statsJson.get("stats");
 		if (stats == null || !stats.getAsJsonObject().has(namespace)) {
@@ -348,11 +336,6 @@ public final class RedisSyncTestHarness implements AutoCloseable {
 		}
 		JsonElement value = stats.getAsJsonObject().getAsJsonObject(namespace).get(stat);
 		return value == null ? null : value.getAsLong();
-	}
-
-	/** Creates a local stats file for this player, which the server reads if the stats load provides nothing */
-	public void setLocalStatsFile(UUID uuid, JsonObject stats) {
-		mLocalStatsFiles.put(uuid, stats);
 	}
 
 	/**
@@ -363,14 +346,13 @@ public final class RedisSyncTestHarness implements AutoCloseable {
 		return loadStats(uuid);
 	}
 
-	/* The server's stats counter for a player: whatever the stats load provides, or else its own stats file */
+	/* The server's stats counter for a player: whatever the stats load provides, or else none, as the server has no stats file */
 	private JsonObject loadStats(UUID uuid) {
 		ServerStatsDataLoadEvent load = new ServerStatsDataLoadEvent(TestVersionAdapter.statsFile(uuid));
 		callEvent(load);
 		String json = load.getJsonData();
 		if (json == null) {
-			JsonObject local = mLocalStatsFiles.get(uuid);
-			return local == null ? TestVersionAdapter.emptyStats() : local.deepCopy();
+			return TestVersionAdapter.emptyStats();
 		}
 		try {
 			return JsonParser.parseString(json).getAsJsonObject();
