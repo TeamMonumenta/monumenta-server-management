@@ -118,9 +118,8 @@ public class DataEventListener implements Listener {
 	/* ******************* Data Save/Load Event Handlers ******************* */
 
 	/*
-	 * Fires at the end of a datapack reload. The server has already saved each player's advancements
-	 * on their own and reloaded them; this full save gives that advancements entry the rest of the
-	 * player's data to go with it.
+	 * Before this event the server saved only the advancements of each player. Do a full save, so that the other
+	 * history lists get an entry to match.
 	 */
 	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
 	public void serverResourcesReloadedEvent(ServerResourcesReloadedEvent event) {
@@ -135,7 +134,7 @@ public class DataEventListener implements Listener {
 		}
 	}
 
-	/* Fires as the server constructs a player, and again for every player in a datapack reload, just after saving their advancements */
+	/* Fires when the server creates the Player, and again for everyone online in a datapack reload */
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
 	public void playerAdvancementDataLoadEvent(PlayerAdvancementDataLoadEvent event) {
 		Player player = event.getPlayer();
@@ -159,7 +158,7 @@ public class DataEventListener implements Listener {
 
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
 	public void playerAdvancementDataSaveEvent(PlayerAdvancementDataSaveEvent event) {
-		/* Always cancel saving the player file to disk with this plugin present */
+		/* Never write the file to disk, even if saving is disabled */
 		event.setCancelled(true);
 
 		if (BukkitConfigAPI.getSavingDisabled()) {
@@ -173,7 +172,7 @@ public class DataEventListener implements Listener {
 			return;
 		}
 
-		/* End of a full save: its stats save should have come by now */
+		/* Advancements are the last part of a full save, so the stats save should have been before this */
 		boolean statsMissed = session.takeAwaitingStatsSave();
 		if (statsMissed) {
 			MMLog.severe("No stats save came in the full save of player=" + playerName
@@ -185,9 +184,8 @@ public class DataEventListener implements Listener {
 		String advPath = MonumentaRedisSyncAPI.getRedisAdvancementsPath(player);
 		String advJsonData = event.getJsonData();
 		/*
-		 * An advancements save outside a full save would push an entry with no matching playerdata,
-		 * scores, etc, and every index into the history after it would pair the wrong entries. So it
-		 * pushes once, and replaces that entry until a full save's advancements take its place.
+		 * Don't always push here, or a datapack reload puts the advancements history out of step with the other
+		 * lists
 		 */
 		boolean replaceHead = session.beginAdvancementsSave(advJsonData);
 		SessionLease.FencedWrite write = new SessionLease.FencedWrite();
@@ -203,16 +201,15 @@ public class DataEventListener implements Listener {
 	}
 
 	/*
-	 * Fires while the server constructs a player, just before the advancement load. Also when
-	 * another plugin reads the stats of a player who is not online here (OfflinePlayer#getStatistic),
-	 * or constructs a fake player; those are not supported, and get nothing from redis.
+	 * Fires when the server creates the Player, just before the advancements load. It also fires when another
+	 * plugin creates a fake player or reads the stats of somebody who is offline. Neither is supported, so
+	 * they get nothing from redis.
 	 */
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
 	public void serverStatsDataLoadEvent(ServerStatsDataLoadEvent event) {
 		if (BukkitConfigAPI.getSavingDisabled()) {
 			return;
 		}
-		/* No Player exists yet during login, so the event carries only a UUID */
 		UUID playerId = event.getPlayerId();
 		LoginData loginData = mSessions.loginDataForStats(playerId);
 		if (loginData == null) {
@@ -227,31 +224,33 @@ public class DataEventListener implements Listener {
 	}
 
 	/*
-	 * Fires in a full save, between the playerdata and advancements saves, for a player online here.
-	 * Also when another plugin changes the stats of a player who is not online here
-	 * (OfflinePlayer#incrementStatistic and similar), which is not supported.
+	 * Fires between the playerdata and advancements saves of a full save. It also fires when another plugin
+	 * changes the stats of somebody who is offline, which isn't supported.
 	 */
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
 	public void serverStatsDataSaveEvent(ServerStatsDataSaveEvent event) {
-		/* Always cancel saving the player file to disk with this plugin present */
+		/* Never write the file to disk, even if saving is disabled */
 		event.setCancelled(true);
 
 		if (BukkitConfigAPI.getSavingDisabled()) {
 			return;
 		}
 
-		/* The server saves a player before removing them, even when they quit, so a full save's player is always online here */
+		/* Players who are quitting still count as online during their final save, so this is somebody offline */
 		UUID playerId = event.getPlayerId();
 		Player player = Bukkit.getPlayer(playerId);
 		if (player == null) {
-			/* The exception is only for its stack trace, which names the plugin that made the change */
+			/* The exception is only there for the stack trace, to see which plugin did it */
 			MMLog.severe("Discarded a change to the stats of uuid=" + playerId + ", who is not online here: offline stats changes are not supported",
 				new IllegalStateException("Offline stats change"));
 			return;
 		}
 		PlayerSession session = mSessions.current(player);
 		if (session == null || !session.takeAwaitingStatsSave()) {
-			/* No playerdata save pushed before it: that save was skipped and logged why, or this is not part of a full save */
+			/*
+			 * The playerdata save was skipped, or this isn't part of a full save. Pushing now would put the history
+			 * lists out of step.
+			 */
 			return;
 		}
 
@@ -267,9 +266,9 @@ public class DataEventListener implements Listener {
 			write.push(statsPath, root.toString());
 		} catch (RuntimeException ex) {
 			/*
-			 * The server's own values may be wrapped, and saving them would lose the 64-bit ones. The newest
-			 * stats are pushed again instead, keeping the stats history lined up with the other lists; what
-			 * this save counted is lost
+			 * The server only has the lower part of big stats, so saving its values could ruin the real ones. Push the
+			 * last saved stats again to keep the history lists in step. The next save that works adds what is missing
+			 * here, but if this was the final save, it is lost.
 			 */
 			MMLog.severe("Failed to process stats data for player=" + playerName + ", so their newest saved stats are kept", ex);
 			write.pushHeadAgain(statsPath);
@@ -306,7 +305,7 @@ public class DataEventListener implements Listener {
 		Player player = event.getPlayer();
 		UUID playerId = player.getUniqueId();
 		String playerName = player.getName();
-		/* Even with saving disabled, the session is what caches content and plugin data while online */
+		/* Get the session even if saving is disabled, because it also holds the content and plugin data */
 		PlayerSession session = mSessions.sessionForLoad(player);
 		if (session == null || BukkitConfigAPI.getSavingDisabled()) {
 			return;
@@ -319,30 +318,28 @@ public class DataEventListener implements Listener {
 		long startTime = System.currentTimeMillis();
 		MMLog.debug("Loading playerdata for player=" + playerName + " session=" + session);
 
-		/* The server loads playerdata once per connection, so the login's data is no longer needed after it */
 		LoginData loginData = session.getLoginData();
 		session.dropLoginData();
 		if (loginData == null) {
 			/*
-			 * Another plugin called Player#loadData. The player keeps what they have. With no data from
-			 * here the server would read its own file for them, which may be years old, so it is given none.
+			 * The server only loads this once, so another plugin must have called Player#loadData. Don't just return,
+			 * or the server loads its own file for the player, which could be years old. Give it a path that doesn't
+			 * exist, and the player keeps what they have.
 			 */
 			MMLog.warning("Ignoring a second playerdata load for player=" + playerName, new IllegalStateException("Second playerdata load"));
 			event.setPath(new File(event.getPath().getPath() + ".ignored"));
 			return;
 		}
 		try {
-			/* Load the primary shared NBT data */
 			byte[] data = loginData.data();
 			if (data == null) {
-				/* A new player, whose other data is empty too: the session keeps its empty defaults */
+				/* A new player has no other data either, so keep the empty defaults */
 				MMLog.warning("No data for player '" + playerName + "' - if they are not new, this is a serious error!");
 				return;
 			}
 			MMLog.debug("Player data loaded for player=" + playerName);
 			MMLog.trace(() -> "Player data: " + b64encode(data));
 
-			/* Load content data */
 			String contentData = loginData.content();
 			if (contentData == null) {
 				MMLog.info("Player '" + player.getName() + "' has no content data");
@@ -364,7 +361,6 @@ public class DataEventListener implements Listener {
 				}
 			}
 
-			/* Load plugin data */
 			String pluginData = loginData.plugins();
 			if (pluginData == null) {
 				MMLog.info("Player '" + playerName + "' has no plugin data");
@@ -374,7 +370,6 @@ public class DataEventListener implements Listener {
 				MMLog.trace(() -> "Plugin data: " + pluginData);
 			}
 
-			/* Load scoreboards */
 			final String scoreData = loginData.scores();
 			MMLog.debug("Scoreboard data loaded for player=" + playerName);
 			mAdapter.resetPlayerScores(playerName, Bukkit.getScoreboardManager().getMainScoreboard());
@@ -390,26 +385,19 @@ public class DataEventListener implements Listener {
 				MMLog.warning("No scoreboard data for player '" + playerName + "' - if they are not new, this is a serious error!");
 			}
 
-			/* Get all the shard data for all shards and worlds */
 			Map<String, String> shardData = session.getShardData();
-			/* Look up in the shard data first the "overall" part - which world this player was on last time they were on this shard */
-			World playerWorld = null; // If null at the end of this block, will use default world
-			String lastSavedWorldName = null; // The saved world name from shard data. Might be different from the playerWorld if save data indicated one world, but it is not loaded so fell back to the default
+			/* This plugin never loads worlds. If the saved world is not loaded, the player goes to the default world. */
+			World playerWorld = null;
+			String lastSavedWorldName = null;
 			if (shardData.isEmpty()) {
 
-				/* This is not an error - this will happen whenever a player first joins the game */
 				MMLog.info("Player '" + playerName + "' has never been to any shard before");
 			} else {
 				MMLog.debug("Shard data loaded for player=" + playerName);
 				MMLog.trace(() -> "Shard data: " + mGson.toJson(shardData));
 
-				/* Figure out what world the player's sharddata indicates they should join
-				 * If shard data does not contain this shard name, no info on what world to use - use the default one
-				 * If shard data contains this shard name, fetch world parameters from it, preferring UUID, then name. Loaded worlds only, this plugin does not load worlds automatically.
-				 */
 				String overallShardData = shardData.get(BukkitConfigAPI.getShardName());
 				if (overallShardData == null) {
-					/* This is not an error - this will happen whenever a player first visits a new shard */
 					MMLog.debug("Player '" + playerName + "' has never been to this shard before");
 				} else {
 					JsonObject shardDataJson = mGson.fromJson(overallShardData, JsonObject.class);
@@ -431,9 +419,7 @@ public class DataEventListener implements Listener {
 				playerWorld = Bukkit.getWorlds().getFirst();
 			}
 
-			/* After this point playerWorld is always non-null and a valid loaded world */
-
-			// Throw an event that lets other plugins modify the join world.
+			// Other plugins can change the world here, or load the one that was saved
 			MMLog.trace("Calling PlayerJoinSetWorldEvent for player '" + playerName + "' with world={" + playerWorld.getUID() + ": " + playerWorld.getName() + "}, lastSavedWorld={" + lastSavedWorldName + "}");
 			PlayerJoinSetWorldEvent worldEvent = new PlayerJoinSetWorldEvent(player, playerWorld, lastSavedWorldName);
 			Bukkit.getPluginManager().callEvent(worldEvent);
@@ -446,7 +432,6 @@ public class DataEventListener implements Listener {
 				MMLog.trace("No shard data for player '" + playerName + "'");
 				worldShardDataJson = new JsonObject();
 			} else {
-				/* Look up in the shard data first the "world" part - data from this world about where the player should be */
 				String worldShardData = shardData.get(MonumentaRedisSyncAPI.getRedisPerShardDataWorldKey(playerWorld));
 				if (worldShardData == null || worldShardData.isEmpty()) {
 					MMLog.trace("No world shard data for player '" + playerName + "', using default");
@@ -457,10 +442,7 @@ public class DataEventListener implements Listener {
 				}
 			}
 
-			/* At this point shardDataJson is a JSON object, possibly empty or containing this world's last saved data elements */
-
 			if (!worldShardDataJson.has("Pos")) {
-				// No position data, put player at world spawn
 				Location spawn = playerWorld.getSpawnLocation();
 
 				JsonArray pos = new JsonArray();
@@ -477,8 +459,6 @@ public class DataEventListener implements Listener {
 
 			MonumentaRedisSyncAPI.PlayerWorldData.removeForeignSpawn(worldShardDataJson, playerWorld);
 			worldShardDataJson.addProperty("world", playerWorld.getName());
-
-			/* At this point shardDataJson contains at minimum the world the player should be attached to and the location/rotation */
 
 			Object nbtTagCompound = mAdapter.retrieveSaveData(data, worldShardDataJson);
 			event.setData(nbtTagCompound);
@@ -536,7 +516,6 @@ public class DataEventListener implements Listener {
 
 		JsonObject pluginData = session.getPluginData();
 
-		/* Gives other plugins a chance to add their data */
 		long startTime = System.currentTimeMillis();
 		PlayerSaveEvent newEvent = new PlayerSaveEvent(player);
 		Bukkit.getPluginManager().callEvent(newEvent);
@@ -554,40 +533,33 @@ public class DataEventListener implements Listener {
 			String dataPath = MonumentaRedisSyncAPI.getRedisDataPath(player);
 
 			/*
-			 * sharddata
-			 * This has two parts - an entry for the overall shard, and an entry for the specific world the player is on
+			 * Shard data has one entry per shard with the world the player was in, and one per world with their position
+			 * there
 			 */
 			String shardDataPath = MonumentaRedisSyncAPI.getRedisPerShardDataPath(player);
-			// Save the data specifically for the world the player is currently on
 			String worldKey = MonumentaRedisSyncAPI.getRedisPerShardDataWorldKey(player.getWorld());
-			// Also update the local sharddata cache
 			Map<String, String> shardDataMap = session.getShardData();
 			shardDataMap.put(worldKey, data.getShardData());
 			MMLog.trace("sharddata (world): " + worldKey + "=" + data.getShardData());
 
-			// Save the data for this shard indicating which world the player is currently on
 			JsonObject overallShardData = new JsonObject();
 			overallShardData.addProperty("World", player.getWorld().getName());
 			String overallShardDataStr = mGson.toJson(overallShardData);
 			shardDataMap.put(BukkitConfigAPI.getShardName(), overallShardDataStr);
 			MMLog.trace("sharddata (overall): " + BukkitConfigAPI.getShardName() + "=" + overallShardDataStr);
 
-			/* history */
 			String histPath = MonumentaRedisSyncAPI.getRedisHistoryPath(player);
 			String history = BukkitConfigAPI.getShardName() + "|" + System.currentTimeMillis() + "|" + playerName;
 			MMLog.trace(() -> "history: " + history);
 
-			/* content */
 			String contentPath = MonumentaRedisSyncAPI.getRedisContentPath(player);
 			String contentData = mGson.toJson(session.getContentData().toJson());
 			MMLog.trace(() -> "content: " + contentData);
 
-			/* plugindata */
 			String pluginDataPath = MonumentaRedisSyncAPI.getRedisPluginDataPath(player);
 			String pluginDataStr = mGson.toJson(pluginData);
 			MMLog.trace(() -> "plugindata: " + pluginDataStr);
 
-			/* Scoreboards */
 			MMLog.trace("Saving scoreboard data for player=" + playerName);
 			long scoreStartTime = System.currentTimeMillis();
 			String scoreboardData = mGson.toJson(mAdapter.getPlayerScoresAsJson(playerName, Bukkit.getScoreboardManager().getMainScoreboard()));
@@ -600,7 +572,11 @@ public class DataEventListener implements Listener {
 			if (worldShardData != null) {
 				write.hset(shardDataPath, worldKey, worldShardData);
 			}
-			/* Marked once nothing can stop the push, and before the write runs: the stats and advancements saves that follow rely on it */
+			/*
+			 * Only call this once nothing can stop the write any more. It tells the stats and advancements saves that
+			 * they belong to a full save, and if the playerdata write never happened, the history lists would be out of
+			 * step.
+			 */
 			session.beginPlayerdataSave();
 			session.write(write
 				.hset(shardDataPath, BukkitConfigAPI.getShardName(), overallShardDataStr)
