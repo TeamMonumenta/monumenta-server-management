@@ -234,7 +234,7 @@ public class NetworkChatPlugin extends JavaPlugin implements Listener {
 	private static void loadAvailablePronouns(CommandSender sender) {
 		sender.sendMessage(Component.text("Loading pronouns...", NamedTextColor.GREEN));
 		Bukkit.getScheduler().runTaskAsynchronously(getInstance(), () -> {
-			String pronounsLocation = NetworkChatPlugin.getInstance().getDataFolder() + File.separator + "global_filters" + File.separator + "pronouns.txt";
+			String pronounsLocation = getInstance().getDataFolder() + File.separator + "global_filters" + File.separator + "pronouns.txt";
 			File pronounsPath = new File(pronounsLocation);
 			if (!pronounsPath.isFile()) {
 				sender.sendMessage(Component.text(
