@@ -58,6 +58,7 @@ public class PlayerState {
 	private final Map<UUID, String> mUnwatchedChannelIds = new HashMap<>();
 	private final Set<UUID> mUnloadedChannels = new HashSet<>();
 
+	private String mPronouns = "";
 	private String mProfileMessage = "";
 
 	public PlayerState(Player player) {
@@ -197,6 +198,11 @@ public class PlayerState {
 			}
 		}
 
+		@Nullable JsonPrimitive pronounsJson = obj.getAsJsonPrimitive("pronouns");
+		if (pronounsJson != null && obj.getAsJsonPrimitive().isString()) {
+			state.mPronouns = pronounsJson.getAsString();
+		}
+
 		@Nullable JsonPrimitive profileMessageJson = obj.getAsJsonPrimitive("profileMessage");
 		if (profileMessageJson != null && profileMessageJson.isString()) {
 			state.mProfileMessage = profileMessageJson.getAsString();
@@ -254,6 +260,9 @@ public class PlayerState {
 		result.addProperty("isPaused", mChatPaused);
 		if (mActiveChannelId != null) {
 			result.addProperty("activeChannel", mActiveChannelId.toString());
+		}
+		if (mPronouns != null && !mPronouns.isEmpty()) {
+			result.addProperty("pronouns", mPronouns);
 		}
 		if (mProfileMessage != null && !mProfileMessage.isEmpty()) {
 			result.addProperty("profileMessage", mProfileMessage);
@@ -760,6 +769,14 @@ public class PlayerState {
 			mPreviousPlayerIds.clear();
 			mPreviousPlayerIds.add(mPlayerId);
 		}
+	}
+
+	public String pronouns() {
+		return mPronouns;
+	}
+
+	public void pronouns(String newPronouns) {
+		mPronouns = newPronouns;
 	}
 
 	public Component profileMessageComponent() {

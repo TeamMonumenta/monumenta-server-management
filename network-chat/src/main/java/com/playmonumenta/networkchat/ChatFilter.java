@@ -18,6 +18,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.MatchResult;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -326,58 +327,60 @@ public class ChatFilter {
 		}
 	}
 
-	private final Map<String, ChatFilterPattern> mFilters = new HashMap<>();
+	private final Map<String, ChatFilterPattern> mFilters = new ConcurrentHashMap<>();
 
 	public static ChatFilter globalFilter(CommandSender sender) {
 		ChatFilter filter = new ChatFilter();
 
-		String folderLocation = NetworkChatPlugin.getInstance().getDataFolder() + File.separator + "global_filters";
-		File directory = new File(folderLocation);
-		if (!directory.isDirectory()) {
-			sender.sendMessage(Component.text("global_filters folder does not exist; using default", NamedTextColor.YELLOW));
-		} else {
-			Gson gson = new Gson();
+		Bukkit.getScheduler().runTaskAsynchronously(NetworkChatPlugin.getInstance(), () -> {
+			String folderLocation = NetworkChatPlugin.getInstance().getDataFolder() + File.separator + "global_filters";
+			File directory = new File(folderLocation);
+			if (!directory.isDirectory()) {
+				sender.sendMessage(Component.text("global_filters folder does not exist; using default", NamedTextColor.YELLOW));
+			} else {
+				Gson gson = new Gson();
 
-			List<File> files = FileUtils.getFilesInDirectory(sender,
-				folderLocation,
-				".json",
-				"Unable to find global filters due to IO error:");
-			if (files.isEmpty()) {
-				sender.sendMessage(Component.text("global_filters folder has no filter files; using default", NamedTextColor.YELLOW));
+				List<File> files = FileUtils.getFilesInDirectory(sender,
+					folderLocation,
+					".json",
+					"Unable to find global filters due to IO error:");
+				if (files.isEmpty()) {
+					sender.sendMessage(Component.text("global_filters folder has no filter files; using default", NamedTextColor.YELLOW));
+				}
+				Collections.sort(files);
+
+				for (File file : files) {
+					String content;
+					try {
+						content = FileUtils.readFile(file.getPath());
+					} catch (Exception e) {
+						sender.sendMessage(Component.text("Failed to load global filter file '" + file.getPath() + "'", NamedTextColor.RED));
+						MessagingUtils.sendStackTrace(sender, e);
+						continue;
+					}
+
+					JsonObject patternObject = gson.fromJson(content, JsonObject.class);
+					if (patternObject == null) {
+						sender.sendMessage(Component.text("Failed to parse global filter file '" + file.getPath() + "' as JSON object", NamedTextColor.RED));
+						continue;
+					}
+
+					try {
+						ChatFilterPattern pattern = ChatFilterPattern.fromJson(sender, patternObject);
+						filter.mFilters.put(pattern.id(), pattern);
+					} catch (Exception e) {
+						sender.sendMessage(Component.text("Failed to load chat filter pattern: ", NamedTextColor.RED));
+						MessagingUtils.sendStackTrace(sender, e);
+					}
+				}
 			}
-			Collections.sort(files);
 
-			for (File file : files) {
-				String content;
-				try {
-					content = FileUtils.readFile(file.getPath());
-				} catch (Exception e) {
-					sender.sendMessage(Component.text("Failed to load global filter file '" + file.getPath() + "'", NamedTextColor.RED));
-					MessagingUtils.sendStackTrace(sender, e);
-					continue;
-				}
-
-				JsonObject patternObject = gson.fromJson(content, JsonObject.class);
-				if (patternObject == null) {
-					sender.sendMessage(Component.text("Failed to parse global filter file '" + file.getPath() + "' as JSON object", NamedTextColor.RED));
-					continue;
-				}
-
-				try {
-					ChatFilterPattern pattern = ChatFilterPattern.fromJson(sender, patternObject);
-					filter.mFilters.put(pattern.id(), pattern);
-				} catch (Exception e) {
-					sender.sendMessage(Component.text("Failed to load chat filter pattern: ", NamedTextColor.RED));
-					MessagingUtils.sendStackTrace(sender, e);
-				}
+			if (filter.mFilters.isEmpty()) {
+				fallbackGlobalFilter(sender, filter);
 			}
-		}
 
-		if (filter.mFilters.isEmpty()) {
-			fallbackGlobalFilter(sender, filter);
-		}
-
-		sender.sendMessage(Component.text("Loaded " + filter.mFilters.size() + " filter pattern(s)", NamedTextColor.GREEN));
+			sender.sendMessage(Component.text("Loaded " + filter.mFilters.size() + " filter pattern(s)", NamedTextColor.GREEN));
+		});
 
 		return filter;
 	}

@@ -1,7 +1,10 @@
 package com.playmonumenta.networkchat.utils;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileReader;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitOption;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,6 +20,25 @@ import org.bukkit.command.CommandSender;
 public class FileUtils {
 	public static String readFile(String fileName) throws Exception {
 		return Files.readString(Path.of(fileName));
+	}
+
+	public static List<String> readFileLines(String fileName) throws Exception {
+		List<String> lines = new ArrayList<>();
+
+		try (BufferedReader reader = new BufferedReader(new FileReader(fileName, StandardCharsets.UTF_8))) {
+			while (true) {
+				String line = reader.readLine();
+				if (line == null) {
+					break;
+				}
+				line = line.strip();
+				if (!line.isBlank()) {
+					lines.add(line);
+				}
+			}
+		}
+
+		return lines;
 	}
 
 	/**

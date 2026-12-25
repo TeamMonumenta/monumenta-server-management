@@ -234,6 +234,7 @@ public class MessagingUtils {
 			return Component.text(player.getName(), NamedTextColor.RED)
 				.hoverEvent(Component.text("Invalid player state, please relog.", NamedTextColor.RED));
 		}
+		Component pronouns = Component.text(state.pronouns());
 		Component profileMessage = state.profileMessageComponent();
 		String postPapiProcessing = PlaceholderAPI.setPlaceholders(player, NetworkChatPlugin.messageFormat("player"))
 			.replaceAll("[§&][Rr]", "§r" + colorMiniMessage)
@@ -244,6 +245,7 @@ public class MessagingUtils {
 			Placeholder.component("team_prefix", teamPrefix),
 			Placeholder.component("team_displayname", teamDisplayName),
 			Placeholder.component("team_suffix", teamSuffix),
+			Placeholder.component("pronouns", pronouns),
 			Placeholder.component("profile_message", profileMessage),
 			Placeholder.component("item", () -> {
 				if (!CommandUtils.hasPermission(player, "networkchat.transform.item")) {
