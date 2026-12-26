@@ -34,6 +34,8 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.scoreboard.Team;
 import org.jetbrains.annotations.Nullable;
 
+import static com.playmonumenta.networkchat.PlayerState.MAX_PRONOUNS_ROW;
+
 public class MessagingUtils {
 	public static final GsonComponentSerializer GSON_SERIALIZER = GsonComponentSerializer.gson();
 	public static final LegacyComponentSerializer LEGACY_SERIALIZER = LegacyComponentSerializer.legacySection();
@@ -234,6 +236,20 @@ public class MessagingUtils {
 			return Component.text(player.getName(), NamedTextColor.RED)
 				.hoverEvent(Component.text("Invalid player state, please relog.", NamedTextColor.RED));
 		}
+		StringBuilder pronounsText = new StringBuilder(50);
+		int n = state.pronouns().size();
+		for (int i = 0; i < n; i++) {
+			pronounsText.append(state.pronouns().get(i));
+			if (i == n -1) {
+				break;
+			}
+			if (i % MAX_PRONOUNS_ROW == MAX_PRONOUNS_ROW - 1) {
+				pronounsText.append('\n');
+			} else {
+				pronounsText.append(' ');
+			}
+		}
+		Component pronouns = Component.text(pronounsText.toString());
 		Component profileMessage = state.profileMessageComponent();
 		String postPapiProcessing = PlaceholderAPI.setPlaceholders(player, NetworkChatPlugin.messageFormat("player"))
 			.replaceAll("[§&][Rr]", "§r" + colorMiniMessage)
@@ -244,6 +260,7 @@ public class MessagingUtils {
 			Placeholder.component("team_prefix", teamPrefix),
 			Placeholder.component("team_displayname", teamDisplayName),
 			Placeholder.component("team_suffix", teamSuffix),
+			Placeholder.component("pronouns", pronouns),
 			Placeholder.component("profile_message", profileMessage),
 			Placeholder.component("item", () -> {
 				if (!CommandUtils.hasPermission(player, "networkchat.transform.item")) {

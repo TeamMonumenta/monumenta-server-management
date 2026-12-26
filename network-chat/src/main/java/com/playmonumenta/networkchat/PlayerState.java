@@ -23,6 +23,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -38,6 +39,9 @@ import org.jetbrains.annotations.Nullable;
 
 // TODO Track how many players are in a channel on this server/overall
 public class PlayerState {
+	public static final int MAX_PRONOUNS = 12;
+	public static final int MAX_PRONOUNS_ROW = 4;
+
 	private final UUID mPlayerId;
 	private final ConcurrentSkipListSet<UUID> mPreviousPlayerIds = new ConcurrentSkipListSet<>();
 	private boolean mChatPaused;
@@ -58,6 +62,7 @@ public class PlayerState {
 	private final Map<UUID, String> mUnwatchedChannelIds = new HashMap<>();
 	private final Set<UUID> mUnloadedChannels = new HashSet<>();
 
+	private List<String> mPronouns = new ArrayList<>(MAX_PRONOUNS);
 	private String mProfileMessage = "";
 
 	public PlayerState(Player player) {
@@ -197,6 +202,16 @@ public class PlayerState {
 			}
 		}
 
+		@Nullable JsonArray pronounsJson = obj.getAsJsonArray("pronouns");
+		if (pronounsJson != null) {
+			List<String> pronouns = new ArrayList<>(pronounsJson.size());
+			for (JsonElement jsonElement : pronounsJson) {
+				String rawPronouns = jsonElement.getAsString();
+				pronouns.add(rawPronouns);
+			}
+			state.mPronouns = pronouns;
+		}
+
 		@Nullable JsonPrimitive profileMessageJson = obj.getAsJsonPrimitive("profileMessage");
 		if (profileMessageJson != null && profileMessageJson.isString()) {
 			state.mProfileMessage = profileMessageJson.getAsString();
@@ -254,6 +269,13 @@ public class PlayerState {
 		result.addProperty("isPaused", mChatPaused);
 		if (mActiveChannelId != null) {
 			result.addProperty("activeChannel", mActiveChannelId.toString());
+		}
+		if (mPronouns != null && !mPronouns.isEmpty()) {
+			JsonArray jsonArray = new JsonArray();
+			for (String pronoun : mPronouns) {
+				jsonArray.add(pronoun);
+			}
+			result.add("pronouns", jsonArray);
 		}
 		if (mProfileMessage != null && !mProfileMessage.isEmpty()) {
 			result.addProperty("profileMessage", mProfileMessage);
@@ -760,6 +782,19 @@ public class PlayerState {
 			mPreviousPlayerIds.clear();
 			mPreviousPlayerIds.add(mPlayerId);
 		}
+	}
+
+	public List<String> pronouns() {
+		return mPronouns;
+	}
+
+	public void setPronouns(List<String> newPronouns) {
+		mPronouns.clear();
+		mPronouns.addAll(newPronouns);
+	}
+
+	public void resetPronouns() {
+		mPronouns.clear();
 	}
 
 	public Component profileMessageComponent() {
