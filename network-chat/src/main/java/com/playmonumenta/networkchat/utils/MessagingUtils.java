@@ -240,7 +240,7 @@ public class MessagingUtils {
 		int n = state.pronouns().size();
 		for (int i = 0; i < n; i++) {
 			pronounsText.append(state.pronouns().get(i));
-			if (i == n -1) {
+			if (i == n - 1) {
 				break;
 			}
 			if (i % MAX_PRONOUNS_ROW == MAX_PRONOUNS_ROW - 1) {

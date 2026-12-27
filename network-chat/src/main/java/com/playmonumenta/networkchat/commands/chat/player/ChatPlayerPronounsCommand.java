@@ -40,7 +40,7 @@ public class ChatPlayerPronounsCommand {
 			String lastPronoun = emptyLastPronoun ? "" : pronouns[pronouns.length - 1];
 			String beforeLastPronoun = arg.substring(0, arg.length() - lastPronoun.length());
 			for (String s : available) {
-				if(s.startsWith(lastPronoun)) {
+				if (s.startsWith(lastPronoun)) {
 					suggestions.add(beforeLastPronoun + s);
 				}
 			}
