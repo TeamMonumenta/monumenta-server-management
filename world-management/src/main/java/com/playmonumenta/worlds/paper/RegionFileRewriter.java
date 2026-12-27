@@ -33,7 +33,7 @@ public final class RegionFileRewriter {
 	private RegionFileRewriter() {
 	}
 
-	public static void rewriteDir(Path srcDir, Path dstDir, RegionKind kind) throws IOException {
+	public static void copyWithNewUuids(Path srcDir, Path dstDir, RegionKind kind) throws IOException {
 		Files.createDirectories(dstDir);
 		// Not just the .mca files, because a chunk that is too big for its region file is in a c.<x>.<z>.mcc file next to it
 		List<Path> regionFiles = new ArrayList<>();
@@ -51,11 +51,11 @@ public final class RegionFileRewriter {
 		}
 		// Changing a chunk can add or delete .mcc files, so don't start before everything is copied
 		for (Path regionFile : regionFiles) {
-			rewriteFile(regionFile, kind);
+			regenerateFile(regionFile, kind);
 		}
 	}
 
-	private static void rewriteFile(Path file, RegionKind kind) throws IOException {
+	private static void regenerateFile(Path file, RegionKind kind) throws IOException {
 		Matcher matcher = REGION_FILE.matcher(file.getFileName().toString());
 		if (!matcher.matches()) {
 			throw new IOException("Region file name does not encode coordinates: " + file);
@@ -73,7 +73,7 @@ public final class RegionFileRewriter {
 				if (chunk == null) {
 					continue;
 				}
-				if (regenChunk(chunk, kind, file, chunkX, chunkZ)) {
+				if (regenerateChunk(chunk, kind, file, chunkX, chunkZ)) {
 					region.writeChunk(chunkX, chunkZ, chunk);
 					rewritten++;
 				} else {
@@ -86,7 +86,7 @@ public final class RegionFileRewriter {
 	}
 
 	// Returns whether anything was changed
-	private static boolean regenChunk(ReadWriteNBT chunk, RegionKind kind, Path file, int chunkX, int chunkZ)
+	private static boolean regenerateChunk(ReadWriteNBT chunk, RegionKind kind, Path file, int chunkX, int chunkZ)
 		throws IOException {
 		// Before 1.18 everything was inside "Level". Nothing here looks in there, so the entities would keep their old
 		// UUIDs. A template that hasn't been loaded in years can still have chunks like that.
@@ -102,8 +102,8 @@ public final class RegionFileRewriter {
 		boolean modified = false;
 		for (ReadWriteNBT entry : chunk.getCompoundList(listKey)) {
 			modified |= kind == RegionKind.ENTITIES
-				? EntityUuidRegenerator.regenEntity(entry)
-				: EntityUuidRegenerator.regenBlockEntity(entry);
+				? EntityUuidRegenerator.regenerateEntity(entry)
+				: EntityUuidRegenerator.regenerateBlockEntity(entry);
 		}
 		return modified;
 	}

@@ -137,7 +137,7 @@ public class WorldManagementListener implements Listener {
 		} else {
 			MMLog.debug("playerJoinSetWorldEvent: player=" + player.getName() + " Attempting to sort the player by world");
 			try {
-				sortWorld = getSortWorld(player);
+				sortWorld = getOrLoadSortWorld(player);
 				event.setWorld(sortWorld);
 				MMLog.debug("playerJoinSetWorldEvent: player=" + player.getName() + " sorted the player by score into " + sortWorld.getName());
 			} catch (Exception ex) {
@@ -149,7 +149,7 @@ public class WorldManagementListener implements Listener {
 		ContentData contentData = MonumentaRedisSyncAPI.getPlayerContentData(player);
 		World expectedContentWorld;
 		try {
-			expectedContentWorld = getSortWorld(player, info);
+			expectedContentWorld = getOrLoadSortWorld(player, info);
 		} catch (Exception ignored) {
 			expectedContentWorld = null;
 		}
@@ -159,7 +159,7 @@ public class WorldManagementListener implements Listener {
 			sortWorld != null && expectedContentWorld != null &&
 			expectedContentWorld.getName().equals(sortWorld.getName())
 		) {
-			preprocessArrivalContentData(player, contentData, sortWorld.getName(), true);
+			setArrivalLocation(player, contentData, sortWorld.getName(), true);
 		}
 
 		if (WorldManagementPlugin.getNotifyWorldPermission() != null && player.hasPermission(WorldManagementPlugin.getNotifyWorldPermission())) {
@@ -172,7 +172,7 @@ public class WorldManagementListener implements Listener {
 	}
 
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
-	public void playerInitialSpawnEvent(PlayerSpawnLocationEvent event) {
+	public void recordJoiningWorld(PlayerSpawnLocationEvent event) {
 		// get world
 		final var loc = event.getSpawnLocation();
 		final var world = loc.getWorld();
@@ -185,7 +185,7 @@ public class WorldManagementListener implements Listener {
 	}
 
 	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = false)
-	public void playerJoinedEvent(PlayerJoinEvent event) {
+	public void forgetJoiningWorld(PlayerJoinEvent event) {
 		mJoiningPlayerWorlds.remove(event.getPlayer().getUniqueId());
 	}
 
@@ -206,7 +206,7 @@ public class WorldManagementListener implements Listener {
 		}
 		World expectedContentWorld;
 		try {
-			expectedContentWorld = getSortWorld(player, info);
+			expectedContentWorld = getOrLoadSortWorld(player, info);
 		} catch (Exception ignored) {
 			expectedContentWorld = null;
 		}
@@ -215,7 +215,7 @@ public class WorldManagementListener implements Listener {
 			expectedContentWorld != null && expectedContentWorld.getName().equals(player.getWorld().getName())
 		);
 		if (processContentData) {
-			processEphemeralContentData(player, contentData, oldWorld.getName());
+			applyOneTimeContentData(player, contentData, oldWorld.getName());
 		}
 
 		String instanceObjective = info.getInstanceObjective();
@@ -339,7 +339,7 @@ public class WorldManagementListener implements Listener {
 	 * @return A future indicating the application of the arrival location, and any other pre-teleport data
 	 */
 	@SuppressWarnings("SameParameterValue") // isLocalWorld will be false when handling other shards later
-	protected CompletableFuture<Void> preprocessArrivalContentData(Player player, ContentData contentData, String arrivalWorld, boolean isLocalWorld) {
+	protected CompletableFuture<Void> setArrivalLocation(Player player, ContentData contentData, String arrivalWorld, boolean isLocalWorld) {
 		OptionalLocation arrivalLocation = contentData.getArrivalLocation();
 		if (arrivalLocation == null) {
 			return CompletableFuture.completedFuture(null);
@@ -358,7 +358,7 @@ public class WorldManagementListener implements Listener {
 		return future;
 	}
 
-	protected void processEphemeralContentData(Player player, ContentData contentData, String returnWorld) {
+	protected void applyOneTimeContentData(Player player, ContentData contentData, String returnWorld) {
 		// Player is joining the content they're assigned to;
 		// check for any post-arrival data, apply it, then clear temporary data
 
@@ -429,9 +429,9 @@ public class WorldManagementListener implements Listener {
 		}
 	}
 
-	/** Same as {@link #getSortWorld(Player, ContentInfo)}, with the player's current content */
-	protected World getSortWorld(Player player) throws Exception {
-		return getSortWorld(player, WorldManagementPlugin.getContentInfo(player));
+	/** Same as {@link #getOrLoadSortWorld(Player, ContentInfo)}, with the player's current content */
+	protected World getOrLoadSortWorld(Player player) throws Exception {
+		return getOrLoadSortWorld(player, WorldManagementPlugin.getContentInfo(player));
 	}
 
 	/**
@@ -441,7 +441,7 @@ public class WorldManagementListener implements Listener {
 	 * Must be called from the main thread
 	 * @throws Exception If info is null, or the world can't be loaded or created
 	 */
-	protected World getSortWorld(Player player, @Nullable ContentInfo info) throws Exception {
+	protected World getOrLoadSortWorld(Player player, @Nullable ContentInfo info) throws Exception {
 		if (info == null) {
 			throw new Exception("Tried to get sort world for player but no instancing content info exists");
 		}

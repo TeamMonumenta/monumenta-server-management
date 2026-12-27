@@ -64,7 +64,7 @@ public final class WorldCopyTestHarness {
 		for (Path fixture : fixtures) {
 			String name = fixture.getFileName().toString();
 			try {
-				WorldCopier.copyWorldRegenUuids(fixture, outputs.resolve(name));
+				WorldCopier.copyWorldWithNewUuids(fixture, outputs.resolve(name));
 				MMLog.info(LOG_PREFIX + "PASS " + name);
 				passed++;
 			} catch (IOException | RuntimeException | Error ex) {

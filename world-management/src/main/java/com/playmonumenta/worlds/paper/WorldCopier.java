@@ -19,14 +19,14 @@ import java.util.Set;
  * to be left out, because Bukkit won't load two worlds that have the same one.
  */
 public final class WorldCopier {
-	private static final Set<String> RAW_COPIED_DIRS = Set.of("monumenta");
+	private static final Set<String> UNMODIFIED_DIRS = Set.of("monumenta");
 
 	private WorldCopier() {
 	}
 
 	/** Replaces dest if it exists, and deletes it again if the copy fails. Slow, call async. */
-	public static void copyWorldRegenUuids(Path source, Path dest) throws IOException {
-		MMLog.trace("WorldCopier: copyWorldRegenUuids source=" + source + " dest=" + dest);
+	public static void copyWorldWithNewUuids(Path source, Path dest) throws IOException {
+		MMLog.trace("WorldCopier: copyWorldWithNewUuids source=" + source + " dest=" + dest);
 		validateSingleDimension(source);
 
 		// The server may have crashed during an earlier copy
@@ -41,24 +41,24 @@ public final class WorldCopier {
 					Path target = dest.resolve(name);
 					if (Files.isDirectory(entry)) {
 						if (name.equals("entities")) {
-							RegionFileRewriter.rewriteDir(entry, target, RegionKind.ENTITIES);
+							RegionFileRewriter.copyWithNewUuids(entry, target, RegionKind.ENTITIES);
 						} else if (name.equals("region")) {
-							RegionFileRewriter.rewriteDir(entry, target, RegionKind.REGION);
-						} else if (RAW_COPIED_DIRS.contains(name)) {
-							copyTreeRaw(entry, target);
+							RegionFileRewriter.copyWithNewUuids(entry, target, RegionKind.REGION);
+						} else if (UNMODIFIED_DIRS.contains(name)) {
+							copyDirectory(entry, target);
 						} else {
 							MMLog.warning("WorldCopier: skipping non-whitelisted directory " + entry);
 						}
 					} else if (name.equals("level.dat")) {
-						copyLevelDat(entry, target, dest.getFileName().toString());
+						copyLevelDatWithNewName(entry, target, dest.getFileName().toString());
 					} else {
 						MMLog.warning("WorldCopier: skipping non-whitelisted file " + entry);
 					}
 				}
 			}
-			MMLog.trace("WorldCopier: copyWorldRegenUuids completed for dest=" + dest);
+			MMLog.trace("WorldCopier: copyWorldWithNewUuids completed for dest=" + dest);
 		} catch (IOException | RuntimeException | Error ex) {
-			MMLog.trace("WorldCopier: copyWorldRegenUuids failed for dest=" + dest + ": " + ex);
+			MMLog.trace("WorldCopier: copyWorldWithNewUuids failed for dest=" + dest + ": " + ex);
 			try {
 				FileUtils.deleteRecursively(dest);
 			} catch (IOException cleanupEx) {
@@ -98,19 +98,19 @@ public final class WorldCopier {
 	}
 
 	// Bukkit also sets LevelName to the folder name when it loads a world, so an old name here does no harm
-	private static void copyLevelDat(Path src, Path dst, String destWorldName) throws IOException {
+	private static void copyLevelDatWithNewName(Path src, Path dst, String destWorldName) throws IOException {
 		ReadWriteNBT nbt = WorldStorageAdapters.get().readNbtFile(src);
 		nbt.getOrCreateCompound("Data").setString("LevelName", destWorldName);
 		WorldStorageAdapters.get().writeNbtFile(dst, nbt);
 	}
 
-	private static void copyTreeRaw(Path srcDir, Path dstDir) throws IOException {
+	private static void copyDirectory(Path srcDir, Path dstDir) throws IOException {
 		Files.createDirectories(dstDir);
 		try (DirectoryStream<Path> entries = Files.newDirectoryStream(srcDir)) {
 			for (Path entry : entries) {
 				Path target = dstDir.resolve(entry.getFileName().toString());
 				if (Files.isDirectory(entry)) {
-					copyTreeRaw(entry, target);
+					copyDirectory(entry, target);
 				} else {
 					Files.copy(entry, target);
 				}

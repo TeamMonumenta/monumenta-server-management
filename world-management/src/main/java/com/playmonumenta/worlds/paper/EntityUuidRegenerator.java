@@ -57,36 +57,36 @@ public final class EntityUuidRegenerator {
 	private static final String ENTITY_SCORES_KEY = "monumenta:entity_scores";
 
 	/** Returns whether anything was changed */
-	public static boolean regenEntity(ReadWriteNBT entity) {
-		return regenNode(entity, NodeType.ENTITY);
+	public static boolean regenerateEntity(ReadWriteNBT entity) {
+		return regenerateByType(entity, NodeType.ENTITY);
 	}
 
 	/** Returns whether anything was changed */
-	public static boolean regenBlockEntity(ReadWriteNBT blockEntity) {
-		return regenNode(blockEntity, NodeType.BLOCK_ENTITY);
+	public static boolean regenerateBlockEntity(ReadWriteNBT blockEntity) {
+		return regenerateByType(blockEntity, NodeType.BLOCK_ENTITY);
 	}
 
-	private static boolean regenNode(ReadWriteNBT nbt, NodeType type) {
+	private static boolean regenerateByType(ReadWriteNBT nbt, NodeType type) {
 		boolean changed = false;
 		switch (type) {
 			case ENTITY:
-				changed |= regenUuidIfPresent(nbt);
+				changed |= replaceUuidIfPresent(nbt);
 				changed |= clearWorldUuid(nbt);
 				changed |= clearEntityScores(nbt);
-				changed |= recurse(nbt, ENTITY_TO_ENTITY, NodeType.ENTITY);
-				changed |= recurse(nbt, ENTITY_TO_ITEM, NodeType.ITEM);
+				changed |= regenerateChildren(nbt, ENTITY_TO_ENTITY, NodeType.ENTITY);
+				changed |= regenerateChildren(nbt, ENTITY_TO_ITEM, NodeType.ITEM);
 				break;
 			case BLOCK_ENTITY:
 				// Block entities have no UUID of their own in 1.20.4. This is in case a later version adds one.
-				changed |= regenUuidIfPresent(nbt);
+				changed |= replaceUuidIfPresent(nbt);
 				changed |= clearWorldUuid(nbt);
-				changed |= recurse(nbt, BLOCK_ENTITY_TO_ENTITY, NodeType.ENTITY);
-				changed |= recurse(nbt, BLOCK_ENTITY_TO_ITEM, NodeType.ITEM);
+				changed |= regenerateChildren(nbt, BLOCK_ENTITY_TO_ENTITY, NodeType.ENTITY);
+				changed |= regenerateChildren(nbt, BLOCK_ENTITY_TO_ITEM, NodeType.ITEM);
 				break;
 			case ITEM:
-				changed |= recurse(nbt, ITEM_TO_ENTITY, NodeType.ENTITY);
-				changed |= recurse(nbt, ITEM_TO_BLOCK_ENTITY, NodeType.BLOCK_ENTITY);
-				changed |= recurse(nbt, ITEM_TO_ITEM, NodeType.ITEM);
+				changed |= regenerateChildren(nbt, ITEM_TO_ENTITY, NodeType.ENTITY);
+				changed |= regenerateChildren(nbt, ITEM_TO_BLOCK_ENTITY, NodeType.BLOCK_ENTITY);
+				changed |= regenerateChildren(nbt, ITEM_TO_ITEM, NodeType.ITEM);
 				break;
 			default:
 				break;
@@ -94,18 +94,18 @@ public final class EntityUuidRegenerator {
 		return changed;
 	}
 
-	private static boolean recurse(ReadWriteNBT nbt, String[] paths, NodeType childType) {
+	private static boolean regenerateChildren(ReadWriteNBT nbt, String[] paths, NodeType childType) {
 		boolean changed = false;
 		for (String path : paths) {
-			for (ReadWriteNBT child : resolvePath(nbt, path)) {
-				changed |= regenNode(child, childType);
+			for (ReadWriteNBT child : findCompounds(nbt, path)) {
+				changed |= regenerateByType(child, childType);
 			}
 		}
 		return changed;
 	}
 
 	// Skips anything that is missing or has the wrong type
-	private static List<ReadWriteNBT> resolvePath(ReadWriteNBT root, String path) {
+	private static List<ReadWriteNBT> findCompounds(ReadWriteNBT root, String path) {
 		List<ReadWriteNBT> current = new ArrayList<>();
 		current.add(root);
 		for (String segment : path.split("\\.")) {
@@ -138,7 +138,7 @@ public final class EntityUuidRegenerator {
 		return current;
 	}
 
-	private static boolean regenUuidIfPresent(ReadWriteNBT entity) {
+	private static boolean replaceUuidIfPresent(ReadWriteNBT entity) {
 		if (!entity.hasTag("UUID") && !entity.hasTag("UUIDMost") && !entity.hasTag("UUIDLeast")) {
 			return false;
 		}

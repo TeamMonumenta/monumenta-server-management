@@ -97,7 +97,7 @@ public class MonumentaWorldManagementAPI {
 		// advancements and stats, and rollbacks need every history list in redis to get a new entry.
 		MonumentaRedisSyncAPI.savePlayer(player);
 
-		World newWorld = listener.getSortWorld(player);
+		World newWorld = listener.getOrLoadSortWorld(player);
 		MMLog.debug("MonumentaWorldManagementAPI.sortWorld(Player " + player.getName() + "): newWorld = " + newWorld.getName());
 
 		ContentInfo info = WorldManagementPlugin.getContentInfo(player);
@@ -106,7 +106,7 @@ public class MonumentaWorldManagementAPI {
 		MMLog.debug("MonumentaWorldManagementAPI.sortWorld(Player " + player.getName() + "): contentData = " + (contentData == null ? "null" : contentData.getId()));
 		World expectedContentWorld;
 		try {
-			expectedContentWorld = listener.getSortWorld(player, info);
+			expectedContentWorld = listener.getOrLoadSortWorld(player, info);
 		} catch (Exception ignored) {
 			expectedContentWorld = null;
 		}
@@ -118,13 +118,13 @@ public class MonumentaWorldManagementAPI {
 		);
 		MMLog.debug("MonumentaWorldManagementAPI.sortWorld(Player " + player.getName() + "): processContentData = " + processContentData);
 
-		CompletableFuture<Void> preprocessArrivalDataFuture;
+		CompletableFuture<Void> arrivalLocationFuture;
 		if (processContentData) {
-			preprocessArrivalDataFuture = WorldManagementListener.getInstance().preprocessArrivalContentData(player, contentData, newWorld.getName(), true);
+			arrivalLocationFuture = WorldManagementListener.getInstance().setArrivalLocation(player, contentData, newWorld.getName(), true);
 		} else {
-			preprocessArrivalDataFuture = CompletableFuture.completedFuture(null);
+			arrivalLocationFuture = CompletableFuture.completedFuture(null);
 		}
-		preprocessArrivalDataFuture.whenComplete((ignored, ex) -> {
+		arrivalLocationFuture.whenComplete((ignored, ex) -> {
 			if (ex != null) {
 				MMLog.severe("Unable to set world arrival data for " + player.getName() + " on " + newWorld.getName(), ex);
 			}
@@ -133,7 +133,7 @@ public class MonumentaWorldManagementAPI {
 			MonumentaRedisSyncAPI.getPlayerWorldData(player, newWorld).applyToPlayer(player);
 
 			if (processContentData) {
-				listener.processEphemeralContentData(player, contentData, oldWorld.getName());
+				listener.applyOneTimeContentData(player, contentData, oldWorld.getName());
 			}
 		});
 	}
@@ -179,7 +179,7 @@ public class MonumentaWorldManagementAPI {
 				throw new Exception("World '" + worldName + "' does not exist and templateName is null");
 			}
 
-			plugin.getWorldGenerator().getWorldInstance(worldName, templateName);
+			plugin.getWorldGenerator().claimPregeneratedWorld(worldName, templateName);
 
 			AVAILABLE_WORLDS_CACHE = Arrays.copyOf(AVAILABLE_WORLDS_CACHE, AVAILABLE_WORLDS_CACHE.length + 1);
 			AVAILABLE_WORLDS_CACHE[AVAILABLE_WORLDS_CACHE.length - 1] = worldName;
@@ -286,7 +286,7 @@ public class MonumentaWorldManagementAPI {
 			// Rename it once it's finished, so that nobody can load a world that is still being copied
 			File tempWorld = new File(newWorldName + ".generating");
 			try {
-				WorldCopier.copyWorldRegenUuids(new File(fromWorldName).toPath(), tempWorld.toPath());
+				WorldCopier.copyWorldWithNewUuids(new File(fromWorldName).toPath(), tempWorld.toPath());
 
 				File finalWorld = new File(newWorldName);
 				if (!tempWorld.renameTo(finalWorld)) {

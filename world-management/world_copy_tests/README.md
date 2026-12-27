@@ -1,6 +1,6 @@
 # WorldCopier Test Fixtures
 
-Eight fixture worlds for testing `WorldCopier.copyWorldRegenUuids`. Fixtures
+Eight fixture worlds for testing `WorldCopier.copyWorldWithNewUuids`. Fixtures
 W2-W8 are regenerable via `.venv/bin/python generate.py inputs/`; W1 is an optional
 slot for a real world (see below).
 

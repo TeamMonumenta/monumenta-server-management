@@ -53,9 +53,9 @@ public class WorldGenerator {
 	private boolean mStopped = true;
 	private boolean mCopyInFlight = false;
 	// Lets a copy notice that the config was reloaded while it was running, and that its TemplateState is no longer used
-	private int mGeneration = 0;
+	private int mReloadCount = 0;
 	// So that scanExistingSpares() doesn't delete it
-	private @Nullable String mInFlightGeneratingName = null;
+	private @Nullable String mCopyInFlightFolder = null;
 
 	private WorldGenerator() {
 		INSTANCE = this;
@@ -69,8 +69,8 @@ public class WorldGenerator {
 	}
 
 	public void reloadConfig() {
-		cancelGeneration(true);
-		mGeneration++;
+		stopGeneration();
+		mReloadCount++;
 		mTemplates.clear();
 
 		Map<String, Integer> templatePregenLimits = WorldManagementPlugin.getPregeneratedInstanceLimits();
@@ -105,7 +105,7 @@ public class WorldGenerator {
 		scanExistingSpares();
 
 		mStopped = false;
-		scheduleNext();
+		startNextCopy();
 	}
 
 	// Also deletes failed copies and spares above the limit
@@ -123,7 +123,7 @@ public class WorldGenerator {
 			}
 			if (name.endsWith(GENERATING_SUFFIX)) {
 				// This copy was started before the reload and is still running
-				if (name.equals(mInFlightGeneratingName)) {
+				if (name.equals(mCopyInFlightFolder)) {
 					continue;
 				}
 				MMLog.info("Deleting failed generating world " + name);
@@ -179,7 +179,7 @@ public class WorldGenerator {
 	 * Renames a spare to worldName, or does nothing if that world already exists. Main thread only.
 	 * @throws Exception If there is no spare. Making one now would freeze the server for too long.
 	 */
-	public void getWorldInstance(String worldName, String templateName) throws Exception {
+	public void claimPregeneratedWorld(String worldName, String templateName) throws Exception {
 		MMLog.debug("Preparing world " + worldName);
 		if (worldExists(worldName)) {
 			MMLog.debug("World already exists: " + worldName);
@@ -198,7 +198,7 @@ public class WorldGenerator {
 		}
 		if (index == null) {
 			// So that there may be one next time
-			scheduleNext();
+			startNextCopy();
 			throw new Exception("No pregenerated worlds are currently available");
 		}
 
@@ -223,13 +223,13 @@ public class WorldGenerator {
 			throw new Exception("Failed to rename " + pregenName + " to " + worldName);
 		}
 
-		scheduleNext();
+		startNextCopy();
 	}
 
 	// Starts copying the next missing spare, unless a copy is already running. Each copy calls this again when it's done.
-	public void scheduleNext() {
+	public void startNextCopy() {
 		if (!Bukkit.isPrimaryThread()) {
-			Bukkit.getScheduler().runTask(WorldManagementPlugin.getInstance(), this::scheduleNext);
+			Bukkit.getScheduler().runTask(WorldManagementPlugin.getInstance(), this::startNextCopy);
 			return;
 		}
 		if (mStopped || mCopyInFlight) {
@@ -260,18 +260,18 @@ public class WorldGenerator {
 		mCopyInFlight = true;
 		final TemplateState state = target;
 		final int spareIndex = index;
-		final int generation = mGeneration;
-		mInFlightGeneratingName = pregenName(state, spareIndex) + GENERATING_SUFFIX;
+		final int reloadCount = mReloadCount;
+		mCopyInFlightFolder = pregenName(state, spareIndex) + GENERATING_SUFFIX;
 		Bukkit.getScheduler().runTaskAsynchronously(WorldManagementPlugin.getInstance(), () -> {
 			Exception failure = null;
 			try {
-				copyOne(state, spareIndex);
+				generateSpare(state, spareIndex);
 			} catch (Exception ex) {
 				failure = ex;
 			}
 			final Exception finalFailure = failure;
 			Bukkit.getScheduler().runTask(WorldManagementPlugin.getInstance(),
-				() -> onCopyComplete(state, spareIndex, generation, finalFailure));
+				() -> onCopyComplete(state, spareIndex, reloadCount, finalFailure));
 		});
 	}
 
@@ -290,7 +290,7 @@ public class WorldGenerator {
 	}
 
 	// Slow, call async
-	private void copyOne(TemplateState state, int index) throws Exception {
+	private void generateSpare(TemplateState state, int index) throws Exception {
 		if (!worldExists(state.mName)) {
 			throw new Exception("Template world does not exist: " + state.mName);
 		}
@@ -301,7 +301,7 @@ public class WorldGenerator {
 			+ ", " + (int) (100 * progress()) + "% total)");
 
 		String generatingName = pregenName + GENERATING_SUFFIX;
-		WorldCopier.copyWorldRegenUuids(new File(state.mName).toPath(), new File(generatingName).toPath());
+		WorldCopier.copyWorldWithNewUuids(new File(state.mName).toPath(), new File(generatingName).toPath());
 
 		// This is the outdated spare that is being replaced
 		File pregenDir = new File(pregenName);
@@ -313,11 +313,11 @@ public class WorldGenerator {
 		}
 	}
 
-	private void onCopyComplete(TemplateState state, int index, int generation, @Nullable Exception failure) {
+	private void onCopyComplete(TemplateState state, int index, int reloadCount, @Nullable Exception failure) {
 		mCopyInFlight = false;
-		mInFlightGeneratingName = null;
+		mCopyInFlightFolder = null;
 
-		if (generation != mGeneration) {
+		if (reloadCount != mReloadCount) {
 			// This spare is forgotten for now. The next copy with this index replaces it, or the next reload finds it.
 			MMLog.info("Discarding pregeneration result for " + pregenName(state, index)
 				+ " from before the last config reload");
@@ -337,13 +337,13 @@ public class WorldGenerator {
 		}
 
 		if (!mStopped) {
-			scheduleNext();
+			startNextCopy();
 		}
 	}
 
 	/** Doesn't stop a copy that is already running */
-	public void cancelGeneration(boolean stopGenerating) {
-		mStopped = stopGenerating;
+	public void stopGeneration() {
+		mStopped = true;
 	}
 
 	private static @Nullable Integer pollAny(Set<Integer> set) {
