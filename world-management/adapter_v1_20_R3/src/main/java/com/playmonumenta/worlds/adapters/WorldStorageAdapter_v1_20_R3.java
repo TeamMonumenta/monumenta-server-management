@@ -15,13 +15,8 @@ import net.minecraft.world.level.chunk.storage.RegionFile;
 import org.jetbrains.annotations.Nullable;
 
 /*
- * World storage access for 1.20.4, implemented directly on the server's own Anvil classes.
- *
- * RegionFile is the same class the server uses to load and save chunks, so sector allocation,
- * compression and .mcc spilling are by construction what a running server expects.
- *
- * NBT-API wraps the native CompoundTag in place rather than copying it, so a chunk is decompressed
- * once on read and compressed once on write with no intermediate re-encoding.
+ * For 1.20.4. The server loads and saves its own chunks with RegionFile too. That takes care of compression, and of
+ * oversized chunks, which go into .mcc files next to the region file.
  */
 public class WorldStorageAdapter_v1_20_R3 implements WorldStorageAdapter {
 	@Override
@@ -39,7 +34,7 @@ public class WorldStorageAdapter_v1_20_R3 implements WorldStorageAdapter {
 		NbtIo.writeCompressed(unwrap(nbt), file);
 	}
 
-	// NBT-API hands out a live view of the native tag; recovering it avoids a serialization round trip.
+	// NBT-API is only a wrapper around Minecraft's CompoundTag, so that can be taken out again without converting anything
 	private static CompoundTag unwrap(ReadWriteNBT nbt) {
 		if (!(nbt instanceof NBTContainer container)) {
 			throw new IllegalArgumentException("Expected a root NBT compound, got " + nbt.getClass().getName());
@@ -51,9 +46,11 @@ public class WorldStorageAdapter_v1_20_R3 implements WorldStorageAdapter {
 		private final RegionFile mRegionFile;
 
 		private RegionAccessImpl(Path path) throws IOException {
-			// Args: the directory oversized chunks spill into as c.<x>.<z>.mcc, then dsync - left off
-			// because a copy a crash leaves half-written is discarded and redone, not recovered.
-			mRegionFile = new RegionFile(path, path.getParent(), false);
+			// With dsync (StandardOpenOption.DSYNC), every write waits until the data is really on the disk, so a crash
+			// can't lose it. That's slow, and not needed here: if the server crashes while copying a world,
+			// the unfinished copy is deleted and a new one is made.
+			boolean dsync = false;
+			mRegionFile = new RegionFile(path, path.getParent(), dsync);
 		}
 
 		@Override
@@ -65,7 +62,7 @@ public class WorldStorageAdapter_v1_20_R3 implements WorldStorageAdapter {
 
 		@Override
 		public void writeChunk(int chunkX, int chunkZ, ReadWriteNBT chunk) throws IOException {
-			// Closing the stream is what commits the chunk to the region file.
+			// Nothing is written to the file until the stream is closed
 			try (DataOutputStream out = mRegionFile.getChunkDataOutputStream(new ChunkPos(chunkX, chunkZ))) {
 				NbtIo.write(unwrap(chunk), out);
 			}

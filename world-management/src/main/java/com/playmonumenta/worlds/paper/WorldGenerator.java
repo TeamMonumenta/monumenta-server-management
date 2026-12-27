@@ -14,21 +14,16 @@ import org.bukkit.Bukkit;
 import org.jetbrains.annotations.Nullable;
 
 /*
- * Pregenerates world instances by copying template worlds on an async thread, so a player joining an
- * instance that does not yet exist can be served a ready-made copy with a cheap rename on the main thread.
+ * Keeps some copies ("spares") of each template world ready. Creating an instance is then just renaming a folder, which
+ * is fast enough to do on the main thread while a player is joining.
  *
- * All scheduler state lives on the main thread. The only async work is a single world copy at a time:
- * the main thread picks the next instance to generate, hands the copy to an async task, records the result
- * back on the main thread, and repeats until every template's pool is full. Consuming an instance and
- * reloading config both simply poke scheduleNext().
+ * Only the copying itself is async, and only one world is copied at a time. Everything else is on the main thread.
  *
- * A spare is considered up to date if its level.dat was modified at or after the template's; since a
- * freshly copied spare's level.dat is written at copy time, restarting the server with an unchanged
- * template finds a full pool of fresh spares and generates nothing. Editing a template makes its existing
- * spares read as outdated, so they are regenerated (and served only as a fallback meanwhile).
+ * A spare is outdated if its level.dat is older than the template's. This is only checked when the config is loaded, so
+ * reload it after changing a template. Outdated spares are still used while there are no new ones.
  */
 public class WorldGenerator {
-	// State is only written on the main thread - no synchronization needed.
+	// Not synchronized, so only change it on the main thread
 	private static class TemplateState {
 		public final String mName;
 		public final int mLimit;
@@ -57,10 +52,9 @@ public class WorldGenerator {
 	private final Map<String, TemplateState> mTemplates = new LinkedHashMap<>();
 	private boolean mStopped = true;
 	private boolean mCopyInFlight = false;
-	// Bumped by every reloadConfig(). A copy captures this when it starts; a mismatch on completion
-	// means every TemplateState it referred to has since been discarded.
+	// Lets a copy notice that the config was reloaded while it was running, and that its TemplateState is no longer used
 	private int mGeneration = 0;
-	// Destination of the copy in flight, if any, so scanExistingSpares() does not delete it.
+	// So that scanExistingSpares() doesn't delete it
 	private @Nullable String mInFlightGeneratingName = null;
 
 	private WorldGenerator() {
@@ -114,7 +108,7 @@ public class WorldGenerator {
 		scheduleNext();
 	}
 
-	// Classifies every existing pregen_* folder as a fresh or outdated spare, and clears failed copies.
+	// Also deletes failed copies and spares above the limit
 	private void scanExistingSpares() {
 		File root = new File(".");
 		String[] childPaths = root.list();
@@ -128,8 +122,7 @@ public class WorldGenerator {
 				continue;
 			}
 			if (name.endsWith(GENERATING_SUFFIX)) {
-				// A copy started before this reload is still writing here; its result is discarded in
-				// onCopyComplete(), but deleting the folder now would corrupt the copy in progress.
+				// This copy was started before the reload and is still running
 				if (name.equals(mInFlightGeneratingName)) {
 					continue;
 				}
@@ -182,8 +175,10 @@ public class WorldGenerator {
 		return target.isDirectory() && new File(target, "level.dat").isFile();
 	}
 
-	// Renames a ready spare into place as worldName. Prefers a fresh spare; falls back to outdated.
-	// Throws immediately if none is available - callers are on the main thread and must not block.
+	/**
+	 * Renames a spare to worldName, or does nothing if that world already exists. Main thread only.
+	 * @throws Exception If there is no spare. Making one now would freeze the server for too long.
+	 */
 	public void getWorldInstance(String worldName, String templateName) throws Exception {
 		MMLog.debug("Preparing world " + worldName);
 		if (worldExists(worldName)) {
@@ -196,14 +191,13 @@ public class WorldGenerator {
 			throw new Exception("No such template world " + templateName);
 		}
 
-		// Claim a spare by removing it from its pool, so a later call cannot hand out the same folder.
 		Integer index = pollAny(state.mFresh);
 		boolean outdated = index == null;
 		if (outdated) {
 			index = pollAny(state.mOutdated);
 		}
 		if (index == null) {
-			// Kick generation so a spare is ready next time, but don't block waiting for it.
+			// So that there may be one next time
 			scheduleNext();
 			throw new Exception("No pregenerated worlds are currently available");
 		}
@@ -218,8 +212,7 @@ public class WorldGenerator {
 		File target = new File(worldName);
 		if (!oldPath.renameTo(target)) {
 			if (worldExists(pregenName)) {
-				// renameTo() is all-or-nothing, so a spare still in place is still usable; put it back
-				// rather than leaking it until the next config reload. The other branches cannot.
+				// The spare is still there, so it can be used later
 				(outdated ? state.mOutdated : state.mFresh).add(index);
 				MMLog.severe("Failed to rename " + pregenName + " to " + worldName + "; original directory still exists");
 			} else if (worldExists(worldName)) {
@@ -233,10 +226,8 @@ public class WorldGenerator {
 		scheduleNext();
 	}
 
-	// Starts a background copy for the next missing spare, if any. At most one copy runs at a time;
-	// the result is recorded on the main thread, which then calls this again to continue filling pools.
+	// Starts copying the next missing spare, unless a copy is already running. Each copy calls this again when it's done.
 	public void scheduleNext() {
-		// All state mutations happen on the main thread; if called async, re-schedule there.
 		if (!Bukkit.isPrimaryThread()) {
 			Bukkit.getScheduler().runTask(WorldManagementPlugin.getInstance(), this::scheduleNext);
 			return;
@@ -245,8 +236,7 @@ public class WorldGenerator {
 			return;
 		}
 
-		// Prioritize the template with the fewest ready (fresh) spares so pools fill evenly rather
-		// than draining the configuration in order. Ties keep configuration order (first wins).
+		// Pick the template with the fewest spares, so that they all get some before one of them gets everything
 		TemplateState target = null;
 		int index = -1;
 		for (TemplateState state : mTemplates.values()) {
@@ -263,7 +253,7 @@ public class WorldGenerator {
 			}
 		}
 		if (target == null) {
-			// Every pool is full or failing; stay idle until consumed or reloaded.
+			// All of them are full, or have failed too often
 			return;
 		}
 
@@ -289,8 +279,7 @@ public class WorldGenerator {
 		return PREGEN_PREFIX + state.mName + index;
 	}
 
-	// Lowest spare index in [0, limit) that is not already a fresh spare. May host an outdated spare.
-	// Returns -1 if all indices are already populated
+	// There can still be an outdated spare with this index. Returns -1 if no spares are missing.
 	private int nextFreeIndex(TemplateState state) {
 		for (int i = 0; i < state.mLimit; i++) {
 			if (!state.mFresh.contains(i)) {
@@ -300,7 +289,7 @@ public class WorldGenerator {
 		return -1;
 	}
 
-	// Copies the template into the spare slot. Called async; blocks for potentially a long time.
+	// Slow, call async
 	private void copyOne(TemplateState state, int index) throws Exception {
 		if (!worldExists(state.mName)) {
 			throw new Exception("Template world does not exist: " + state.mName);
@@ -314,7 +303,7 @@ public class WorldGenerator {
 		String generatingName = pregenName + GENERATING_SUFFIX;
 		WorldCopier.copyWorldRegenUuids(new File(state.mName).toPath(), new File(generatingName).toPath());
 
-		// Replace any outdated spare sitting in this slot before moving the fresh copy into place.
+		// This is the outdated spare that is being replaced
 		File pregenDir = new File(pregenName);
 		if (pregenDir.exists()) {
 			FileUtils.deleteRecursively(pregenDir.toPath());
@@ -324,15 +313,12 @@ public class WorldGenerator {
 		}
 	}
 
-	// Records the outcome of a copy on the main thread and schedules the next one.
 	private void onCopyComplete(TemplateState state, int index, int generation, @Nullable Exception failure) {
 		mCopyInFlight = false;
 		mInFlightGeneratingName = null;
 
 		if (generation != mGeneration) {
-			// Config was reloaded mid-copy, so state has been discarded and recording into it would
-			// go nowhere. The finished folder is left untracked: the next copy into that slot
-			// overwrites it, or a later reload's scan classifies it. Costs one redundant copy.
+			// This spare is forgotten for now. The next copy with this index replaces it, or the next reload finds it.
 			MMLog.info("Discarding pregeneration result for " + pregenName(state, index)
 				+ " from before the last config reload");
 		} else if (failure != null) {
@@ -355,8 +341,7 @@ public class WorldGenerator {
 		}
 	}
 
-	// Stops (or resumes) scheduling new copies. Any in-flight copy finishes independently;
-	// there is no long-lived task to cancel.
+	/** Doesn't stop a copy that is already running */
 	public void cancelGeneration(boolean stopGenerating) {
 		mStopped = stopGenerating;
 	}

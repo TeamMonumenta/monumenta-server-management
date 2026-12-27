@@ -14,36 +14,28 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /*
- * Copies a region/ or entities/ folder, regenerating nested entity UUIDs.
+ * Copies a region/ or entities/ folder and gives the entities in the copy new UUIDs.
  *
- * The folder is copied byte for byte first, then chunks are edited in place in the copy. The
- * template is therefore never opened for writing, and a chunk whose UUIDs did not change keeps its
- * original bytes, compression type and external-.mcc placement rather than being re-encoded. Only
- * one chunk is decompressed at a time.
+ * All files are copied first, and then the chunks that need it are changed in the copy. That way the template is
+ * never opened for writing, and chunks without any UUIDs stay exactly as they were.
  */
 public final class RegionFileRewriter {
 	private static final int REGION_WIDTH = 32;
 	private static final int CHUNK_COUNT = REGION_WIDTH * REGION_WIDTH;
-	// Captures the region coordinates, which give the chunk coordinates of the chunks it holds.
 	private static final Pattern REGION_FILE = Pattern.compile("r\\.(-?\\d+)\\.(-?\\d+)\\.mca");
 
-	// Which kind of NBT a region file holds, and therefore where its entity UUIDs live. The two
-	// folders use identical file names and container formats, so only the source folder says which.
+	// The files in entities/ and region/ have the same names and format, so you can't tell them apart without the folder
 	public enum RegionKind {
-		// entities/*.mca: a flat Entities list. Since 1.17 mobs live here, not in region/.
 		ENTITIES,
-		// region/*.mca: terrain plus block_entities.
 		REGION
 	}
 
 	private RegionFileRewriter() {
 	}
 
-	// Copies every file in srcDir to dstDir, then regenerates entity UUIDs in the copied region files.
 	public static void rewriteDir(Path srcDir, Path dstDir, RegionKind kind) throws IOException {
 		Files.createDirectories(dstDir);
-		// Everything is copied, not just *.mca: a chunk too big to store inline lives in a sibling
-		// c.<x>.<z>.mcc file that is part of its region file's contents.
+		// Not just the .mca files, because a chunk that is too big for its region file is in a c.<x>.<z>.mcc file next to it
 		List<Path> regionFiles = new ArrayList<>();
 		try (DirectoryStream<Path> entries = Files.newDirectoryStream(srcDir)) {
 			for (Path entry : entries) {
@@ -57,7 +49,7 @@ public final class RegionFileRewriter {
 				}
 			}
 		}
-		// Second pass: rewriting adds and removes .mcc files in dstDir, so the copy must finish first.
+		// Changing a chunk can add or delete .mcc files, so don't start before everything is copied
 		for (Path regionFile : regionFiles) {
 			rewriteFile(regionFile, kind);
 		}
@@ -93,20 +85,17 @@ public final class RegionFileRewriter {
 			+ " untouched=" + untouched);
 	}
 
-	// Regenerates UUIDs in a parsed chunk according to its region kind; returns whether anything changed.
+	// Returns whether anything was changed
 	private static boolean regenChunk(ReadWriteNBT chunk, RegionKind kind, Path file, int chunkX, int chunkZ)
 		throws IOException {
-		// Pre-1.18 chunks nest everything under "Level", which none of the paths below reach into, so
-		// the chunk would be copied with its UUIDs intact and collide with the template. Minecraft
-		// only upgrades a chunk when it loads it, so an untouched template can still be in this form.
+		// Before 1.18 everything was inside "Level". Nothing here looks in there, so the entities would keep their old
+		// UUIDs. A template that hasn't been loaded in years can still have chunks like that.
 		if (chunk.hasTag("Level")) {
 			throw new IOException("Chunk (" + chunkX + "," + chunkZ + ") in " + file
 				+ " uses the pre-1.18 'Level' layout; load the template on a modern server to"
 				+ " upgrade it before copying");
 		}
 		String listKey = kind == RegionKind.ENTITIES ? "Entities" : "block_entities";
-		// getCompoundList creates or replaces an absent or wrong-typed tag, editing the chunk we are
-		// only inspecting.
 		if (!chunk.hasTag(listKey) || chunk.getType(listKey) != NBTType.NBTTagList) {
 			return false;
 		}

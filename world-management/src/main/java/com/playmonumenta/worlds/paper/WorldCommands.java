@@ -279,7 +279,7 @@ public class WorldCommands {
 			).register();
 
 
-		// Register a copy of "/monumenta worldmanagement forceworld @s world" as "/world <world>" for convenience
+		// Short for /monumenta worldmanagement forceworld @s <world>
 		new CommandAPICommand("world")
 			.withPermission(CommandPermission.fromString("monumenta.worldmanagement.forceworld"))
 			.withArguments(cachedWorldNameArg)
@@ -288,7 +288,7 @@ public class WorldCommands {
 			})
 			.register();
 
-		// Register a copy of "/monumenta worldmanagement listworlds" as "/worlds" for convenience
+		// Short for /monumenta worldmanagement listworlds
 		new CommandAPICommand("worlds")
 			.withPermission(CommandPermission.fromString("monumenta.worldmanagement.listworlds"))
 			.executes((sender, args) -> {
@@ -332,8 +332,8 @@ public class WorldCommands {
 	}
 
 	private static void forceWorld(CommandSender sender, Player player, String worldName) {
-		// Important - need to save the player's location data on the existing world. A full save, so
-		// that every redis history list gets an entry (Player#saveData skips advancements and stats)
+		// Remembers where they are in the world they're leaving. Don't use Player#saveData here, because it doesn't save
+		// advancements and stats, and rollbacks need every history list in redis to get a new entry.
 		try {
 			MonumentaRedisSyncAPI.savePlayer(player);
 		} catch (Exception ex) {
@@ -356,14 +356,8 @@ public class WorldCommands {
 	}
 
 	/**
-	 * Loads all chunks of input world names.
-	 * <p>
-	 * For each specified world name:
-	 * - Load world,
-	 * - Wait for completion
-	 * - Unload world (continue on failure)
-	 * <p>
-	 * Operates on one world at a time. Input world names should be validated beforehand
+	 * Loads and unloads the worlds one after the other. Paper upgrades all chunks of a world when it loads it, but only if
+	 * the server was started with --forceUpgrade.
 	 */
 	private static void upgradeWorlds(List<String> worldNamesIn) {
 		// Copy the input list so it can be modified locally

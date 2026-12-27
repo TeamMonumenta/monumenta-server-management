@@ -114,13 +114,10 @@ public class WorldManagementPlugin extends JavaPlugin {
 	protected void loadConfig() {
 		File configFile = new File(getDataFolder(), "config.yml");
 
-		/* Create the config file & directories if it does not exist */
 		if (!configFile.exists()) {
 			try {
-				// Create parent directories if they do not exist
 				configFile.getParentFile().mkdirs();
 
-				// Copy the default config file
 				InputStream defaultConfig = getClass().getResourceAsStream("/default_config.yml");
 				if (defaultConfig == null) {
 					MMLog.severe("Failed to locate default configuration file; was the plugin jar replaced?");
@@ -132,7 +129,6 @@ public class WorldManagementPlugin extends JavaPlugin {
 			}
 		}
 
-		/* Load the config file & parse it */
 		YamlConfiguration config = YamlConfiguration.loadConfiguration(configFile);
 
 		String logLevel = config.getString("log-level", "INFO");
@@ -250,8 +246,8 @@ public class WorldManagementPlugin extends JavaPlugin {
 	}
 
 	public static @Nullable ContentInfo getContentInfo(Player player) {
-		// TODO: If no matching content is not available on the current shard, and content is enabled, return the local overworld for now
-		// Eventually need to sort the player's shard if this does not match
+		// TODO: If the player's content isn't on this shard, this uses the first content of this shard for now
+		// Eventually need to send the player to a shard that has their content
 		MMLog.debug(() -> "WorldManagementPlugin.getContentInfo(Player " + player.getName() + "): Begin");
 		ContentInfo info = null;
 		if (isSortByContent()) {
@@ -420,7 +416,6 @@ public class WorldManagementPlugin extends JavaPlugin {
 		return super.getLogger();
 	}
 
-	/* If this ever returned null everything would explode anyway, no reason to add error handling around this */
 	protected static WorldManagementPlugin getInstance() {
 		if (INSTANCE == null) {
 			throw new RuntimeException("WorldManagementPlugin accessed before loading");

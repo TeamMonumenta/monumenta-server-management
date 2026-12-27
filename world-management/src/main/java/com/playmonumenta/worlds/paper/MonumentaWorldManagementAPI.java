@@ -28,9 +28,7 @@ public class MonumentaWorldManagementAPI {
 
 	private static String[] AVAILABLE_WORLDS_CACHE = new String[0];
 
-	/**
-	 * Checks whether the named world exists and could be loaded, using the cache. Fast and suitable for main thread.
-	 */
+	/** Same as {@link #isWorldAvailable}, but uses a cache and is fast enough for the main thread */
 	public static boolean isCachedWorldAvailable(String worldName) {
 		for (String name : AVAILABLE_WORLDS_CACHE) {
 			if (name.equals(worldName)) {
@@ -41,61 +39,48 @@ public class MonumentaWorldManagementAPI {
 	}
 
 	/**
-	 * Checks whether the named world exists and could be loaded.
+	 * Whether there is a world folder with this name. The world doesn't have to be loaded.
 	 * <p>
-	 * Note that this uses file I/O and so will be slow - recommend calling this only from an async thread
+	 * Slow because it reads the disk, so try to call it async
 	 */
 	public static boolean isWorldAvailable(String worldName) {
 		File test = new File(worldName);
-		// File is a directory - and contains level.dat
 		return test.isDirectory() && new File(test, "level.dat").isFile();
 	}
 
-	/**
-	 * Gets a list of all the named world folders from the cache. Fast and suitable for main thread.
-	 */
+	/** Same as {@link #getAvailableWorlds}, but uses a cache and is fast enough for the main thread */
 	public static String[] getCachedAvailableWorlds() {
 		return AVAILABLE_WORLDS_CACHE;
 	}
 
 	/**
-	 * Gets a list of all the named world folders.
+	 * Gets the names of all world folders, whether they are loaded or not. Also updates the cache about a tick later.
 	 * <p>
-	 * Note that this uses file I/O and so will be slow - recommend calling this only from an async thread
-	 * <p>
-	 * Updates the available worlds cache, but may take a tick or two before the cache is updated
+	 * Slow because it reads the disk, so try to call it async
 	 */
 	public static String[] getAvailableWorlds() {
 		File root = new File(".");
 		String[] directories = root.list((current, name) -> {
 			File test = new File(current, name);
-			// File is a directory - and contains level.dat
 			return test.isDirectory() && new File(test, "level.dat").isFile();
 		});
 		Bukkit.getScheduler().runTask(WorldManagementPlugin.getInstance(), () -> AVAILABLE_WORLDS_CACHE = directories);
 		return directories;
 	}
 
-	/**
-	 * Refreshes the available worlds cache async. Can be called async or sync, does its work async
-	 * Note that the cache may not be updated for several ticks!
-	 */
+	/** Updates the cache on an async thread, which can take several ticks. Can be called from any thread */
 	public static void refreshCachedAvailableWorlds() {
 		Bukkit.getScheduler().runTaskAsynchronously(WorldManagementPlugin.getInstance(), MonumentaWorldManagementAPI::getAvailableWorlds);
 	}
 
 	/**
-	 * Sorts a player to their appropriate instance world based on their score.
+	 * Moves a player to the world where their content and instance score say they should be.
 	 * <p>
-	 * Many trigger several other things:
-	 * - Player data will be saved
-	 * - Join command (if configured) runs on player the next tick if this results in changing the player's current world
-	 * - Rejoin command (if configured) runs on player the next tick if they are already on this world
-	 * - Additional instances will start pregenerating (if configured)
+	 * Saves the player first, and loads the world or creates it from a pregenerated instance if needed.
+	 * This doesn't run the join or rejoin commands. Those only run when a player logs in.
 	 * <p>
 	 * Must be called from the main thread
-	 * @param player The player to be sorted
-	 * @throws Exception If the world management listener is null (not initialized)
+	 * @throws Exception If the player can't be saved, or their world can't be loaded or created
 	 */
 	public static void sortWorld(Player player) throws Exception {
 		WorldManagementListener listener;
@@ -108,11 +93,10 @@ public class MonumentaWorldManagementAPI {
 		// Remember the player's previous world for later
 		World oldWorld = player.getWorld();
 
-		// Important - need to save the player's location data on the existing world. A full save, so
-		// that every redis history list gets an entry (Player#saveData skips advancements and stats)
+		// Remembers where they are in the world they're leaving. Don't use Player#saveData here, because it doesn't save
+		// advancements and stats, and rollbacks need every history list in redis to get a new entry.
 		MonumentaRedisSyncAPI.savePlayer(player);
 
-		// Figure out what world the player would sort to
 		World newWorld = listener.getSortWorld(player);
 		MMLog.debug("MonumentaWorldManagementAPI.sortWorld(Player " + player.getName() + "): newWorld = " + newWorld.getName());
 
@@ -145,7 +129,7 @@ public class MonumentaWorldManagementAPI {
 				MMLog.severe("Unable to set world arrival data for " + player.getName() + " on " + newWorld.getName(), ex);
 			}
 
-			// Move the player to that world at their last position (or world spawn)
+			// Where they last were in that world, or its spawn if they have never been there
 			MonumentaRedisSyncAPI.getPlayerWorldData(player, newWorld).applyToPlayer(player);
 
 			if (processContentData) {
@@ -177,7 +161,6 @@ public class MonumentaWorldManagementAPI {
 		}
 		MMLog.debug("ensureWorldLoaded enter: worldName=" + worldName + " templateName=" + templateName + " thread=" + Thread.currentThread().getName());
 
-		/* Try to get existing world first */
 		World newWorld = Bukkit.getWorld(worldName);
 		if (newWorld != null) {
 			MMLog.debug("ensureWorldLoaded found existing unlocked: worldName=" + worldName + " templateName=" + templateName + " thread=" + Thread.currentThread().getName());
@@ -188,17 +171,14 @@ public class MonumentaWorldManagementAPI {
 
 		//TODO Check redis to make sure world isn't loaded or created elsewhere
 
-		/* Copy world if it doesn't exist */
 		File worldFolder = new File(worldName);
 		if (worldFolder.isDirectory()) {
 			MMLog.debug("ensureWorldLoaded folder exists: worldName=" + worldName + " templateName=" + templateName + " thread=" + Thread.currentThread().getName());
 		} else {
-			/* Not allowed to create so return null */
 			if (templateName == null) {
 				throw new Exception("World '" + worldName + "' does not exist and templateName is null");
 			}
 
-			/* Create the world using a pregenerated instance - if none are available, throw an exception */
 			plugin.getWorldGenerator().getWorldInstance(worldName, templateName);
 
 			AVAILABLE_WORLDS_CACHE = Arrays.copyOf(AVAILABLE_WORLDS_CACHE, AVAILABLE_WORLDS_CACHE.length + 1);
@@ -246,7 +226,7 @@ public class MonumentaWorldManagementAPI {
 			return future;
 		}
 
-		// Bukkit.getOnlinePlayers() updates the fastest, so it might have a player still loading in
+		// Dead players are missing from World.getPlayers() until they respawn, but not from Bukkit.getOnlinePlayers()
 		for (final var tempPlayer : Bukkit.getOnlinePlayers()) {
 			if (tempPlayer == null) {
 				continue;
@@ -271,10 +251,8 @@ public class MonumentaWorldManagementAPI {
 		}
 
 		if (Bukkit.unloadWorld(world, true)) {
-			// Success!
 			future.complete(null);
 		} else {
-			// Nope
 			future.completeExceptionally(new Exception("Unloading world '" + worldName + "' failed, unknown reason"));
 		}
 
@@ -282,13 +260,9 @@ public class MonumentaWorldManagementAPI {
 	}
 
 	/**
-	 * Copies a world
+	 * Copies a world that isn't loaded, and gives the entities in the copy new UUIDs.
 	 * <p>
-	 * Does most of its work on an async thread, and completes the future on the main thread when done.
-	 * <p>
-	 * Checks that the source world exists and is not loaded
-	 * <p>
-	 * Suggest using .whenComplete((unused, ex) -> your code) to do something on the main thread when done
+	 * Call this from the main thread. The copying is done async, and the future completes on the main thread.
 	 */
 	public static CompletableFuture<Void> copyWorld(String fromWorldName, String newWorldName) {
 		CompletableFuture<Void> future = new CompletableFuture<>();
@@ -309,11 +283,9 @@ public class MonumentaWorldManagementAPI {
 		}
 
 		Bukkit.getScheduler().runTaskAsynchronously(WorldManagementPlugin.getInstance(), () -> {
-			// Copy into a temp folder and rename into place so the world never appears at its final name
-			// while still being written, and so a failed copy leaves nothing behind.
+			// Rename it once it's finished, so that nobody can load a world that is still being copied
 			File tempWorld = new File(newWorldName + ".generating");
 			try {
-				// Copy and regenerate entity UUIDs in-process
 				WorldCopier.copyWorldRegenUuids(new File(fromWorldName).toPath(), tempWorld.toPath());
 
 				File finalWorld = new File(newWorldName);
@@ -333,7 +305,7 @@ public class MonumentaWorldManagementAPI {
 					}
 				}
 				MMLog.severe("Failed to copy world", ex);
-				// Complete on the main thread so whenComplete() callbacks (which touch Bukkit) never run async.
+				// Callers use Bukkit in whenComplete(), so this has to be on the main thread too
 				Bukkit.getScheduler().runTask(WorldManagementPlugin.getInstance(), () -> future.completeExceptionally(ex));
 			}
 		});
@@ -342,14 +314,9 @@ public class MonumentaWorldManagementAPI {
 	}
 
 	/**
-	 * Deletes a world.
+	 * Deletes a world that isn't loaded.
 	 * <p>
-	 * Does most of its work on an async thread, and completes the future on the main thread when done.
-	 * <p>
-	 * Checks that the world is actually a world (has a level.dat file), and will also
-	 * refuse to delete the folder if it contains more than one level of subfolder.
-	 * <p>
-	 * Suggest using .whenComplete((unused, ex) -> your code) to do something on the main thread when done
+	 * Call this from the main thread. The deleting is done async, and the future completes on the main thread.
 	 */
 	public static CompletableFuture<Void> deleteWorld(String worldName) {
 		CompletableFuture<Void> future = new CompletableFuture<>();
@@ -366,7 +333,7 @@ public class MonumentaWorldManagementAPI {
 
 		Bukkit.getScheduler().runTaskAsynchronously(WorldManagementPlugin.getInstance(), () -> {
 			try {
-				// Make sure the folder's depth is appropriate for a world, and cancel if not so it doesn't delete something else
+				// World folders normally aren't nested deeper than this, so if this one is, it may be something else
 				final int maxDepth = 2;
 				final Path rootPath = Paths.get(worldName);
 				final int rootPathDepth = rootPath.getNameCount();
@@ -377,7 +344,7 @@ public class MonumentaWorldManagementAPI {
 					}
 				}
 
-				// Delete all files recursively but do **not** follow symbolic links
+				// This doesn't follow symbolic links
 				Files.walkFileTree(rootPath, new SimpleFileVisitor<>() {
 				   @Override
 				   public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
@@ -397,7 +364,7 @@ public class MonumentaWorldManagementAPI {
 				Bukkit.getScheduler().runTask(WorldManagementPlugin.getInstance(), () -> future.complete(null));
 			} catch (Exception ex) {
 				MMLog.severe("Failed to delete world", ex);
-				// Complete on the main thread so whenComplete() callbacks (which touch Bukkit) never run async.
+				// Callers use Bukkit in whenComplete(), so this has to be on the main thread too
 				Bukkit.getScheduler().runTask(WorldManagementPlugin.getInstance(), () -> future.completeExceptionally(ex));
 			}
 		});

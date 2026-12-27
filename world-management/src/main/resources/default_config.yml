@@ -1,66 +1,64 @@
-# Set the default log level of this plugin
-# Should be one of: ALL FINEST FINER FINE INFO WARNING SEVERE OFF
+# Log level of this plugin
+# One of: ALL TRACE DEBUG INFO WARN ERROR FATAL OFF
 log-level: INFO
 
-# Whether or not this server should automatically sort players into worlds by score when they join
-# Worlds will be automatically created and/or loaded as needed. Recommend combining this with instance pregeneration
+# Whether to send players to the world for their instance score when they join
+# The world is loaded if needed, or created if allow-instance-autocreation is true
 sort-world-by-score-on-join: false
 
-# Whether or not this server should automatically sort players into worlds by score when they respawn
-# Worlds will be automatically created and/or loaded as needed. Recommend combining this with instance pregeneration
+# Whether to send players to the world for their instance score when they respawn
+# The world is loaded if needed, or created from a pregenerated instance
 sort-world-by-score-on-respawn: false
 
-# If set to true and a world joins with an instance score that doesn't already have a corresponding world,
-# a new world will be copied & loaded automatically from the template world
+# Whether to create a world for players whose instance score doesn't have one yet
+# Only works if pregenerated-instances is more than 0, because new worlds are always made from a pregenerated one
 allow-instance-autocreation: true
 
-# After how many ticks of no players should a world be unloaded?
-# This setting only takes effect if is-instanced is true
-# Will not unload the primary world
-# Set to <= 0 to disable automatic unloading
-# The system that manages this checks world activity every 10s
+# Unload a world after it has had no players for this many ticks. This is checked every 10 seconds
+# The primary world is never unloaded
+# Set to 0 to disable
 unload-inactive-world-after-ticks: 12000
 
-# Notify players with this permission which world they are on when they join
-# Set to null to disable
+# Players with this permission are told which world they are in when they join or change worlds
+# Set to "" to disable
 notify-world-permission: "monumenta.worldmanagement.worldnotify"
 
 instancing:
   # Content name from Monumenta Redis Sync API; not fully implemented, use only one entry for now
   content:
-    # The scoreboard objective used to determine what world instance a player should be sent to
+    # The scoreboard objective that says which instance a player belongs in
+    # Players with a score of 0 or less go to the primary world
     instance-objective: Instance
 
-    # Base name of instanced worlds. Worlds will be named <basename>-# (i.e. instance-1, instance-2, etc.)
+    # The instance score is added to this to get the world name (instance1, instance2, etc.)
     # Should be all lowercase
     base-world-name: instance
 
-    # Command to run on players when they join an instanced world for the first time (useful for instance autocreation)
+    # Command to run on players when they log in to a different instance than last time
     # This will be run via the console like: /execute as <player> at @s run <command>
     # Set to null to disable
     join-instance-command: null
 
-    # Command to run on players when they re-join an instanced world after having been there before
+    # Command to run on players when they log in to the same instance as last time
     # This will be run via the console like: /execute as <player> at @s run <command>
     # Set to null to disable
     rejoin-instance-command: null
 
-    # Command to run on players when they respawn in instanced world after dying
+    # Command to run on players when they respawn
+    # Only works if sort-world-by-score-on-respawn is true
     # This will be run via the console like: /execute as <player> at @s run <command>
     # Set to null to disable
     respawn-instance-command: null
 
-    # Number of instances to pre-generate so they are available when a player joins
-    # When the server starts up for the first time with no existing instances, this many instances will be generated immediately as async tasks
-    # After that, when a player joins within the last # instances, more instances will be generated to maintain this number of never-joined instances afterwards
-    # Highly recommended to use this to significantly decrease world loading wait times to get new instances
-    # Set to 0 to disable
+    # How many unused copies of each template world to keep ready for new instances
+    # They are made in the background, one at a time. When one is used, another is made to replace it
+    # Set to 0 to disable. New instances can't be created then
     pregenerated-instances: 0
 
     # Variants and the respective score value in $variant-objective that sets a player to this variant
     # Default variant should have the value 0, which will be used if $variant-objective doesn't exist or has a value that isn't otherwise listed here
     variant-objective: null
     variants:
-      # Name of the template world that will be copied to generate new instances
-      # Should be all lowercase
+      # Name of the template world, and the score that selects it
+      # Should be all lowercase, and must not end with a number
       template: 0
