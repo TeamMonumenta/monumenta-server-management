@@ -215,10 +215,15 @@ lease, which covers the same wait for a session on another shard.
 
 No load event reads redis. Pre-login takes the lease with a script (`SessionLease.acquire`)
 that, if the lease is now this login's, also returns everything the login loads: the newest entry
-of the data, advancements, scores, plugins, content and stats lists, and the shard data hash
+of the data, advancements, scores, plugins, content, stats and history lists, and the shard data hash
 (`LoginData`). The stats are parsed there too, off the main thread; stats that can't be parsed
 refuse the login, since their 64-bit values are nowhere else. All of it is kept as the player's
 pending login, with the lease token, until the first load event turns it into the session.
+
+The login is also refused if playerdata, scores or plugin data are missing for a player who isn't new
+(`LoginData.missing`). Playing without them would save over what can still be restored. Those three
+and the history are saved together, so a new player has none of the four. Missing stats or
+advancements don't refuse a login, because they are saved separately and older players have no stats.
 
 Nothing can write the player's data between that read and the session's own writes:
 
@@ -536,6 +541,7 @@ replays what they missed on arrival, from the quit time it writes into the final
 | Proxy's redis stalls | Each lease check gives up after 5 seconds and connects anyway; the target's login decides |
 | Player clicks Disconnect during a hold | The source has already saved and released; they can rejoin at once |
 | Shard shuts down with players online | Saved and released in `onDisable`; pending handoffs written first |
+| Playerdata, scores or plugin data are missing or empty | The player is refused or kicked with nothing saved, and an exception is logged; they can log in once it is restored |
 | A save fails (redis error) | Logged, not retried; the lease is still released, so the next login loads the save before it |
 
 ## Offline edits

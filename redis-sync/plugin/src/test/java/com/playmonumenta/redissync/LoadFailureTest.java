@@ -1,6 +1,8 @@
 package com.playmonumenta.redissync;
 
 import com.playmonumenta.redissync.RedisSyncTestHarness.TestPlayer;
+import java.util.List;
+import java.util.UUID;
 import org.bukkit.event.player.AsyncPlayerPreLoginEvent;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -69,6 +71,109 @@ public class LoadFailureTest {
 		harness.redisDelete(statsPath);
 		harness.redisRename(statsPath + ".good", statsPath);
 		assertEquals(9, harness.progress(harness.join("Tester")), "logs in once the data is repaired");
+	}
+
+	@Test
+	void missingScoresOrPluginDataRefuseTheLogin(RedisSyncTestHarness harness) throws Exception {
+		TestPlayer saved = harness.savedAndLeft("Tester", 9);
+		UUID uuid = saved.getUniqueId();
+		String scoresPath = MonumentaRedisSyncAPI.getRedisScoresPath(uuid);
+		String pluginsPath = MonumentaRedisSyncAPI.getRedisPluginDataPath(uuid);
+		for (List<String> lost : List.of(List.of(scoresPath), List.of(pluginsPath), List.of(scoresPath, pluginsPath))) {
+			for (String path : lost) {
+				harness.redisRename(path, path + ".good");
+			}
+
+			assertNotEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.login(harness.newPlayer("Tester")), "missing " + lost);
+			harness.awaitWithTicks("lease released", () -> harness.leaseHolder(uuid) == null);
+			assertEquals(1, harness.redisListLength(MonumentaRedisSyncAPI.getRedisDataPath(uuid)), "nothing saved");
+
+			for (String path : lost) {
+				assertEquals(0, harness.redisListLength(path), "nothing saved");
+				harness.redisRename(path + ".good", path);
+			}
+		}
+		assertEquals(9, harness.progress(harness.join("Tester")), "logs in once the data is restored");
+	}
+
+	@Test
+	void missingPlayerdataRefusesTheLoginOfAnEstablishedPlayer(RedisSyncTestHarness harness) throws Exception {
+		TestPlayer saved = harness.savedAndLeft("Tester", 9);
+		UUID uuid = saved.getUniqueId();
+		List<String> together = List.of(MonumentaRedisSyncAPI.getRedisDataPath(uuid), MonumentaRedisSyncAPI.getRedisHistoryPath(uuid),
+			MonumentaRedisSyncAPI.getRedisScoresPath(uuid), MonumentaRedisSyncAPI.getRedisPluginDataPath(uuid));
+		for (String left : together.subList(1, together.size())) {
+			for (String path : together) {
+				if (!path.equals(left)) {
+					harness.redisRename(path, path + ".good");
+				}
+			}
+
+			assertNotEquals(AsyncPlayerPreLoginEvent.Result.ALLOWED, harness.login(harness.newPlayer("Tester")), "only " + left);
+			harness.awaitWithTicks("lease released", () -> harness.leaseHolder(uuid) == null);
+			assertEquals(1, harness.redisListLength(left), "nothing saved");
+
+			for (String path : together) {
+				if (!path.equals(left)) {
+					assertEquals(0, harness.redisListLength(path), "nothing saved");
+					harness.redisRename(path + ".good", path);
+				}
+			}
+		}
+		assertEquals(9, harness.progress(harness.join("Tester")), "logs in once the data is restored");
+	}
+
+	/** Only playerdata, history, scores and plugin data show that a player isn't new */
+	@Test
+	void leftoverDataSavedSeparatelyDoesNotRefuseTheLogin(RedisSyncTestHarness harness) throws Exception {
+		TestPlayer saved = harness.savedAndLeft("Tester", 9);
+		harness.redisDelete(MonumentaRedisSyncAPI.getRedisDataPath(saved));
+		harness.redisDelete(MonumentaRedisSyncAPI.getRedisHistoryPath(saved));
+		harness.redisDelete(MonumentaRedisSyncAPI.getRedisScoresPath(saved));
+		harness.redisDelete(MonumentaRedisSyncAPI.getRedisPluginDataPath(saved));
+
+		assertTrue(harness.join("Tester").isPlaced());
+	}
+
+	/** A player without any scores or plugin data has them saved as {} */
+	@Test
+	void emptyObjectsDoNotRefuseTheLogin(RedisSyncTestHarness harness) throws Exception {
+		TestPlayer saved = harness.savedAndLeft("Tester", 9);
+		harness.redisSetListEntry(MonumentaRedisSyncAPI.getRedisScoresPath(saved), 0, "{}");
+		harness.redisSetListEntry(MonumentaRedisSyncAPI.getRedisPluginDataPath(saved), 0, "{}");
+
+		assertTrue(harness.join("Tester").isPlaced());
+	}
+
+	@Test
+	void emptyScoresOrPluginDataAreNotSavedOver(RedisSyncTestHarness harness) throws Exception {
+		TestPlayer saved = harness.savedAndLeft("Tester", 9);
+		for (String path : List.of(MonumentaRedisSyncAPI.getRedisScoresPath(saved), MonumentaRedisSyncAPI.getRedisPluginDataPath(saved))) {
+			String good = harness.redisListEntry(path, 0);
+			assertNotNull(good);
+			for (String empty : List.of("", "null")) {
+				harness.redisSetListEntry(path, 0, empty);
+				TestPlayer failed = harness.newPlayer("Tester");
+				harness.login(failed);
+				harness.awaitWithTicks("player kicked", () -> !failed.isPlaced());
+				harness.awaitPluginCommandsExecuted();
+				assertEquals(1, harness.redisListLength(path), "nothing saved");
+			}
+			harness.redisSetListEntry(path, 0, good);
+		}
+		assertEquals(9, harness.progress(harness.join("Tester")), "logs in once the data is restored");
+	}
+
+	/** Older players have no stats, and a first save that was cut short can lack advancements */
+	@Test
+	void missingStatsOrAdvancementsDoNotRefuseTheLogin(RedisSyncTestHarness harness) throws Exception {
+		TestPlayer saved = harness.savedAndLeft("Tester", 9);
+		harness.redisDelete(MonumentaRedisSyncAPI.getRedisStatsPath(saved));
+		harness.redisDelete(MonumentaRedisSyncAPI.getRedisAdvancementsPath(saved));
+
+		TestPlayer player = harness.join("Tester");
+		assertTrue(player.isPlaced());
+		assertTrue(harness.hasScores(player));
 	}
 
 	/** Stats that cannot be parsed refuse the login: their 64-bit values are nowhere else, so starting from none would lose them */

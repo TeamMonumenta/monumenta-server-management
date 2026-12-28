@@ -364,6 +364,18 @@ public final class PlayerSessions implements Listener {
 			event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, Component.text("Your previous session is still saving. Please try again in a minute.", NamedTextColor.RED));
 			return;
 		}
+		String missing = data.missing();
+		if (missing != null) {
+			/*
+			 * The exception tracker only gets log lines with an exception, and alerts once for each
+			 * different message. The name is in the message so that every player gets an alert.
+			 */
+			MMLog.severe("Refusing login for uuid=" + uuid + " name=" + event.getName() + ": missing from redis: " + missing,
+				new IllegalStateException("Player data of " + event.getName() + " is damaged, and they can't log in until it is restored. Missing: " + missing));
+			SessionLease.release(uuid, token);
+			event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, Component.text("Some of your player data is missing. Please notify a moderator, so that it can be restored.", NamedTextColor.RED));
+			return;
+		}
 		MMLog.debug(() -> "Took session lease for " + event.getName() + " token=" + token + " after waiting " + waited + "ms");
 		addPendingLogin(uuid, new PendingLogin(event, data, expiresAt));
 	}

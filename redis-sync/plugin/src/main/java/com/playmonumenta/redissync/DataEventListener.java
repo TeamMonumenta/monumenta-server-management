@@ -365,30 +365,23 @@ public class DataEventListener implements Listener {
 			}
 
 			/* Load plugin data */
-			String pluginData = loginData.plugins();
+			JsonObject pluginData = mGson.fromJson(loginData.plugins(), JsonObject.class);
 			if (pluginData == null) {
-				MMLog.info("Player '" + playerName + "' has no plugin data");
-			} else {
-				session.setPluginData(mGson.fromJson(pluginData, JsonObject.class));
-				MMLog.debug("Plugin data loaded for player=" + playerName);
-				MMLog.trace(() -> "Plugin data: " + pluginData);
+				throw new IllegalStateException("The saved plugin data is empty");
 			}
+			session.setPluginData(pluginData);
+			MMLog.debug("Plugin data loaded for player=" + playerName);
+			MMLog.trace(() -> "Plugin data: " + loginData.plugins());
 
 			/* Load scoreboards */
-			final String scoreData = loginData.scores();
+			JsonObject scoreData = mGson.fromJson(loginData.scores(), JsonObject.class);
+			if (scoreData == null) {
+				throw new IllegalStateException("The saved scoreboard data is empty");
+			}
 			MMLog.debug("Scoreboard data loaded for player=" + playerName);
 			mAdapter.resetPlayerScores(playerName, Bukkit.getScoreboardManager().getMainScoreboard());
-			MMLog.trace(() -> "Score data:" + scoreData);
-			if (scoreData != null) {
-				JsonObject obj = mGson.fromJson(scoreData, JsonObject.class);
-				if (obj != null) {
-					ScoreboardUtils.loadFromJsonObject(player, obj);
-				} else {
-					MMLog.severe("Failed to parse player '" + playerName + "' scoreboard data as JSON. This results in data loss!");
-				}
-			} else {
-				MMLog.warning("No scoreboard data for player '" + playerName + "' - if they are not new, this is a serious error!");
-			}
+			MMLog.trace(() -> "Score data:" + loginData.scores());
+			ScoreboardUtils.loadFromJsonObject(player, scoreData);
 
 			/* Get all the shard data for all shards and worlds */
 			Map<String, String> shardData = session.getShardData();

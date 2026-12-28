@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.playmonumenta.redissync.data.PlayerStats;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -18,11 +19,13 @@ import org.jetbrains.annotations.Nullable;
  * @param token       the lease's token, which the login's session writes with
  * @param stats       the 64-bit stats, empty if none are saved
  * @param serverStats the stats JSON to hand the server in their place, or null if none are saved
+ * @param history     which shard made the newest save, and when
  * @param shardData   mutable: it becomes the session's copy of the player's shard data
  */
 record LoginData(
 	String token, byte @Nullable [] data, @Nullable String advancements, @Nullable String scores, @Nullable String plugins,
-	@Nullable String content, PlayerStats stats, @Nullable String serverStats, Map<String, String> shardData
+	@Nullable String content, PlayerStats stats, @Nullable String serverStats, @Nullable String history,
+	Map<String, String> shardData
 ) {
 	/* The lists in the order the script reads them, then the shard data hash */
 	static String[] keys(UUID uuid) {
@@ -33,6 +36,7 @@ record LoginData(
 			MonumentaRedisSyncAPI.getRedisPluginDataPath(uuid),
 			MonumentaRedisSyncAPI.getRedisContentPath(uuid),
 			MonumentaRedisSyncAPI.getRedisStatsPath(uuid),
+			MonumentaRedisSyncAPI.getRedisHistoryPath(uuid),
 			MonumentaRedisSyncAPI.getRedisPerShardDataPath(uuid),
 		};
 	}
@@ -55,7 +59,7 @@ record LoginData(
 	 */
 	static LoginData parse(String token, List<?> reply, int first) {
 		Map<String, String> shardData = new HashMap<>();
-		if (reply.get(first + 6) instanceof List<?> flat) {
+		if (reply.get(first + 7) instanceof List<?> flat) {
 			for (int i = 0; i + 1 < flat.size(); i += 2) {
 				shardData.put(string(flat.get(i)), string(flat.get(i + 1)));
 			}
@@ -69,7 +73,30 @@ record LoginData(
 			serverStats = root.toString();
 		}
 		return new LoginData(token, (byte[]) reply.get(first), nullableString(reply.get(first + 1)),
-			nullableString(reply.get(first + 2)), nullableString(reply.get(first + 3)), nullableString(reply.get(first + 4)), stats, serverStats, shardData);
+			nullableString(reply.get(first + 2)), nullableString(reply.get(first + 3)), nullableString(reply.get(first + 4)), stats, serverStats,
+			nullableString(reply.get(first + 6)), shardData);
+	}
+
+	/**
+	 * Which of playerdata, scores and plugin data were lost, or null if none were. They are saved together with
+	 * the history, so a new player has none of the four and everybody else has all of them. Stats and
+	 * advancements are saved separately and may be missing.
+	 */
+	@Nullable String missing() {
+		if (data == null && history == null && scores == null && plugins == null) {
+			return null;
+		}
+		List<String> missing = new ArrayList<>();
+		if (data == null) {
+			missing.add("playerdata");
+		}
+		if (scores == null) {
+			missing.add("scores");
+		}
+		if (plugins == null) {
+			missing.add("plugin data");
+		}
+		return missing.isEmpty() ? null : String.join(", ", missing);
 	}
 
 	private static @Nullable String nullableString(@Nullable Object value) {
