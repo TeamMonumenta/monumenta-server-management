@@ -3,24 +3,34 @@ package com.playmonumenta.redissync;
 import com.google.errorprone.annotations.MustBeClosed;
 import com.playmonumenta.redissync.utils.MMLog;
 import io.lettuce.core.AbstractRedisAsyncCommands;
+import io.lettuce.core.ClientOptions;
 import io.lettuce.core.RedisClient;
+import io.lettuce.core.RedisConnectionException;
 import io.lettuce.core.RedisURI;
 import io.lettuce.core.TransactionResult;
 import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.async.RedisAsyncCommands;
 import io.lettuce.core.codec.RedisCodec;
 import io.lettuce.core.codec.StringCodec;
+import io.lettuce.core.protocol.ProtocolVersion;
 import io.lettuce.core.resource.ClientResources;
+import io.lettuce.core.resource.Delay;
 import io.lettuce.core.resource.NettyCustomizer;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.PooledByteBufAllocator;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelOption;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.jetbrains.annotations.Nullable;
 
 public class RedisAPI {
@@ -60,6 +70,23 @@ public class RedisAPI {
 		}
 	}
 
+	/*
+	 * Lettuce sends commands again if redis goes away before answering them, except the oldest one when the
+	 * connection ends with an error: that one fails. Redis doesn't answer while it saves on shutdown, so that
+	 * could be a player's save. This hides the error, so lettuce only sees that the connection closed.
+	 */
+	private static final class KeepCommandsOnDisconnect extends ChannelInboundHandlerAdapter {
+		@Override
+		public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+			if (cause instanceof IOException) {
+				MMLog.debug(() -> "Lost connection to redis: " + cause);
+				ctx.close();
+			} else {
+				ctx.fireExceptionCaught(cause);
+			}
+		}
+	}
+
 	public static final RedisCodec<String, String> STRING_STRING_CODEC = StringCodec.UTF8;
 	public static final RedisCodec<String, byte[]> STRING_BYTE_CODEC = StringByteCodec.INSTANCE;
 
@@ -77,6 +104,8 @@ public class RedisAPI {
 		}
 		return sb.toString();
 	}
+
+	private static final Duration RECONNECT_DELAY = Duration.ofSeconds(1);
 
 	@SuppressWarnings("NullAway") // Required to avoid many null checks, this class will always be instantiated if this plugin is loaded
 	private static RedisAPI INSTANCE = null;
@@ -212,6 +241,7 @@ public class RedisAPI {
 		}
 	}
 
+	/** Blocks until redis is up and has loaded its data. */
 	protected RedisAPI(String hostname, int port) {
 		// OutOfDirectMemoryError workaround: https://github.com/redis/lettuce/issues/2590#issuecomment-1888683541
 		mClientResources = ClientResources.builder()
@@ -220,12 +250,46 @@ public class RedisAPI {
 				public void afterBootstrapInitialized(Bootstrap bootstrap) {
 					bootstrap.option(ChannelOption.ALLOCATOR, new PooledByteBufAllocator(false));
 				}
-			}).build();
+
+				@Override
+				public void afterChannelInitialized(Channel channel) {
+					channel.pipeline().addFirst(new KeepCommandsOnDisconnect());
+				}
+			})
+			// The default backs off to 30 seconds between attempts
+			.reconnectDelay(Delay.constant(RECONNECT_DELAY))
+			.build();
 		mRedisClient = RedisClient.create(mClientResources, RedisURI.Builder.redis(hostname, port).build());
-		mConnection = mRedisClient.connect();
-		mStringByteConnection = mRedisClient.connect(StringByteCodec.INSTANCE);
+		/*
+		 * While redis loads its data after a restart it accepts connections, but fails nearly every command.
+		 * With RESP2 lettuce pings before it uses a connection, and that ping fails too, so it keeps
+		 * the commands and tries again later. With RESP3 it doesn't ping, and every save that waited for
+		 * redis to come back would be sent too early and lost.
+		 */
+		mRedisClient.setOptions(ClientOptions.builder().protocolVersion(ProtocolVersion.RESP2).build());
+		mConnection = connectOnceUp(mRedisClient::connect);
+		mStringByteConnection = connectOnceUp(() -> mRedisClient.connect(StringByteCodec.INSTANCE));
 
 		INSTANCE = this;
+	}
+
+	private static <T> T connectOnceUp(Supplier<T> connect) {
+		for (int attempt = 0; ; attempt++) {
+			try {
+				return connect.get();
+			} catch (RedisConnectionException ex) {
+				if (attempt % 30 == 0) {
+					Throwable cause = ex.getCause() == null ? ex : ex.getCause();
+					MMLog.warning("Waiting for redis, can't start without it: " + cause.getMessage());
+				}
+			}
+			try {
+				Thread.sleep(RECONNECT_DELAY.toMillis());
+			} catch (InterruptedException ex) {
+				Thread.currentThread().interrupt();
+				throw new IllegalStateException("Interrupted while waiting for redis", ex);
+			}
+		}
 	}
 
 	@SuppressWarnings("NullAway") // Clearing the singleton is intentional; borrow() after shutdown is a bug either way
@@ -276,6 +340,7 @@ public class RedisAPI {
 		return mStringByteConnection.async();
 	}
 
+	/** False while redis is down or still loading its data. Commands sent then wait until it's back. */
 	public boolean isReady() {
 		return mConnection.isOpen() && mStringByteConnection.isOpen();
 	}

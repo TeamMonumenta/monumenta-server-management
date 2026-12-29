@@ -28,17 +28,17 @@ public class VelocityListener {
 	@Subscribe(priority = -16384)
 	public void playerChooseInitialServerEvent(PlayerChooseInitialServerEvent event) {
 		Player player = event.getPlayer();
-		@Nullable RegisteredServer server = event.getInitialServer().orElse(null);
-		@Nullable String storedServerName = null;
+		@Nullable RegisteredServer server;
+		@Nullable String storedServerName;
 
-		CompletableFuture<String> serverFuture;
-		try (RedisAPI.BorrowedCommands<String, String> conn = RedisAPI.borrow()) {
-			serverFuture = conn.hget(locationsKey(), player.getUniqueId().toString()).toCompletableFuture();
-		}
 		try {
-			storedServerName = serverFuture.get(6, TimeUnit.SECONDS);
+			storedServerName = readLocation(player);
 		} catch (Exception ex) {
-			mPlugin.mLogger.warn("Exception while getting player location for '{}': {}", player.getUsername(), ex.getMessage(), ex);
+			/* Any server picked here would replace the player's saved one as soon as they join it */
+			mPlugin.mLogger.warn("Refusing login of '{}', could not read their location from redis: {}", player.getUsername(), ex.toString());
+			event.setInitialServer(null);
+			player.disconnect(Component.text("The server can't load player data right now. Please try again in a minute.", NamedTextColor.RED));
+			return;
 		}
 
 		String defaultServer = ProxyConfigAPI.getDefaultServer();
@@ -61,6 +61,17 @@ public class VelocityListener {
 			player.sendMessage(Component.text("Failed to send you to '" + storedServerName + "'. Server was not found!", NamedTextColor.RED));
 			mPlugin.mLogger.warn("Failed to connect player '{}' to last server '{}' Server was not found!", player.getUsername(), storedServerName);
 		}
+	}
+
+	private static @Nullable String readLocation(Player player) throws Exception {
+		if (!RedisAPI.getInstance().isReady()) {
+			throw new IllegalStateException("redis is not available");
+		}
+		CompletableFuture<String> location;
+		try (RedisAPI.BorrowedCommands<String, String> conn = RedisAPI.borrow()) {
+			location = conn.hget(locationsKey(), player.getUniqueId().toString()).toCompletableFuture();
+		}
+		return location.get(6, TimeUnit.SECONDS);
 	}
 
 	// Fix for kicks from the server
