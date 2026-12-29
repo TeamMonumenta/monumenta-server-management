@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 import org.jetbrains.annotations.Nullable;
 
@@ -120,7 +121,7 @@ public class RabbitMQManager {
 		}
 	}
 
-	// Must be called on primary thread
+	// Must be called on primary thread. Blocks until RabbitMQ is up.
 	protected RabbitMQManager(RabbitMQManagerAbstractionInterface abstraction, String shardName, String rabbitURI, int heartbeatInterval, int destinationTimeout, long defaultTTL) throws Exception {
 		// Once this project is running on Java 19 or higher, switch to Thread.threadId() instead
 		// (does not exist in this version)
@@ -130,6 +131,12 @@ public class RabbitMQManager {
 		mHeartbeatInterval = heartbeatInterval;
 		mDestinationTimeout = destinationTimeout;
 		mDefaultTTL = defaultTTL;
+
+		ConnectionFactory factory = new ConnectionFactory();
+		factory.setAutomaticRecoveryEnabled(true);
+		factory.setUri(rabbitURI);
+
+		mConnection = connectOnceUp(factory);
 
 		mAbstraction.startHeartbeatRunnable(() -> {
 			Instant now = Instant.now();
@@ -154,11 +161,6 @@ public class RabbitMQManager {
 			}
 		}, 2, 1);
 
-		ConnectionFactory factory = new ConnectionFactory();
-		factory.setAutomaticRecoveryEnabled(true);
-		factory.setUri(rabbitURI);
-
-		mConnection = factory.newConnection();
 		mChannel = mConnection.createChannel();
 		// Print out the reason for disconnection if it happens
 		mConnection.addShutdownListener(new RelayShutdownHandler());
@@ -353,6 +355,20 @@ public class RabbitMQManager {
 		MMLog.info("Started RabbitMQ consumer");
 
 		INSTANCE = this;
+	}
+
+	/* amqp-client only reconnects by itself once it has been connected */
+	private static Connection connectOnceUp(ConnectionFactory factory) throws InterruptedException {
+		for (int attempt = 0; ; attempt++) {
+			try {
+				return factory.newConnection();
+			} catch (IOException | TimeoutException ex) {
+				if (attempt % 30 == 0) {
+					MMLog.warning("Waiting for RabbitMQ, can't start without it: " + ex);
+				}
+			}
+			Thread.sleep(1000);
+		}
 	}
 
 	protected void stop() {
