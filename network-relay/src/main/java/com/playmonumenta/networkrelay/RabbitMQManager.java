@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 import org.jetbrains.annotations.Nullable;
@@ -68,6 +69,11 @@ public class RabbitMQManager {
 	 * send another heartbeat message.
 	 */
 	private Instant mLastHeartbeat = Instant.MIN;
+
+	private static final long OUTAGE_LOG_INTERVAL_SECONDS = 60;
+	private boolean mSendFailing = false;
+	private long mSendFailingSince;
+	private long mNextOutageLogSeconds;
 
 	/*
 	 * Last time a message was received from a destination.
@@ -461,11 +467,31 @@ public class RabbitMQManager {
 				/* Non-broadcast message - send to the default exchange, routing to the appropriate queue */
 				mChannel.basicPublish("", destination, properties, msg);
 			}
+			onMessageSent();
 
 			MMLog.trace("Sent message destination=" + destination + " channel=" + channel);
 			MMLog.trace(() -> "content=" + mGson.toJson(root));
 		} catch (Exception e) {
+			onSendFailed(e);
 			throw new Exception(String.format("Error sending message destination=" + destination + " channel=" + channel), e);
+		}
+	}
+
+	private synchronized void onMessageSent() {
+		mSendFailing = false;
+	}
+
+	/** Logs an exception every minute that sending through RabbitMQ keeps failing, so that it shows up in the exception tracker. */
+	private synchronized void onSendFailed(Exception ex) {
+		if (!mSendFailing) {
+			mSendFailing = true;
+			mSendFailingSince = System.nanoTime();
+			mNextOutageLogSeconds = OUTAGE_LOG_INTERVAL_SECONDS;
+		}
+		long failingSeconds = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - mSendFailingSince);
+		if (failingSeconds >= mNextOutageLogSeconds) {
+			mNextOutageLogSeconds = failingSeconds + OUTAGE_LOG_INTERVAL_SECONDS;
+			MMLog.severe("Sending through RabbitMQ has failed for " + failingSeconds + " seconds, messages to other servers are being lost", ex);
 		}
 	}
 
