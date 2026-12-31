@@ -152,7 +152,7 @@ public class RespawnManager {
 			mPlugin, mWorld, extraRadius, configLabel,
 			name, Collections.singletonList(path), loadPos,
 			respawnTime, respawnTime, null, null,
-			null, null
+			null, null, null, null
 		).thenApply((structure) -> {
 			mRespawns.put(configLabel, structure);
 			mPlugin.saveConfig();
@@ -235,6 +235,11 @@ public class RespawnManager {
 
 	public void setSpawnerBreakTrigger(String label, @Nullable SpawnerBreakTrigger trigger) throws Exception {
 		getStructure(label).setSpawnerBreakTrigger(trigger);
+		mPlugin.saveConfig();
+	}
+
+	public void setVariantSpawnerBreakTrigger(String label, String path, @Nullable SpawnerBreakTrigger trigger) throws Exception {
+		getStructure(label).setVariantSpawnerBreakTrigger(path, trigger);
 		mPlugin.saveConfig();
 	}
 
