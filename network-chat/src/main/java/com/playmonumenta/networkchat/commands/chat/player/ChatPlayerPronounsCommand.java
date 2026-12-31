@@ -133,7 +133,7 @@ public class ChatPlayerPronounsCommand {
 				if (state == null) {
 					throw CommandUtils.fail(sender, MessagingUtils.noChatStateStr(target));
 				}
-				target.sendMessage(Component.text("Your profile message has been set to:", NamedTextColor.GRAY));
+				target.sendMessage(Component.text("Your pronouns have been set to:", NamedTextColor.GRAY));
 				state.setPronouns(Arrays.asList(pronouns));
 				target.sendMessage(Component.text(String.join(" ", state.pronouns()))
 					.clickEvent(ClickEvent.suggestCommand("/" + ChatCommand.COMMAND + " player pronouns set " + String.join(" ", state.pronouns()))));
