@@ -515,7 +515,12 @@ public class ChannelWhisper extends Channel implements ChannelInviteOnly {
 		Component receiverComp;
 		try {
 			UUID receiverUuid = UUID.fromString(extraData.getAsJsonPrimitive("receiver").getAsString());
-			receiverComp = RemotePlayerListener.getPlayerComponent(receiverUuid);
+			// Chat history is redrawn while the player joins, before the network knows they are online
+			if (recipient instanceof Player player && player.getUniqueId().equals(receiverUuid)) {
+				receiverComp = MessagingUtils.playerComponent(player);
+			} else {
+				receiverComp = RemotePlayerListener.getPlayerComponent(receiverUuid);
+			}
 		} catch (Exception e) {
 			MMLog.warning("Could not get receiver from Message; reason: " + e.getMessage());
 			receiverComp = Component.text("ErrorLoadingName");
