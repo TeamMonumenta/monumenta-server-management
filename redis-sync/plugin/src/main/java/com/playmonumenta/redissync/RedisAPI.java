@@ -244,11 +244,13 @@ public class RedisAPI {
 	/** Blocks until redis is up and has loaded its data. */
 	protected RedisAPI(String hostname, int port) {
 		// OutOfDirectMemoryError workaround: https://github.com/redis/lettuce/issues/2590#issuecomment-1888683541
+		// Shared, because each allocator keeps a few MB and every attempt to connect would make another
+		PooledByteBufAllocator allocator = new PooledByteBufAllocator(false);
 		mClientResources = ClientResources.builder()
 			.nettyCustomizer(new NettyCustomizer() {
 				@Override
 				public void afterBootstrapInitialized(Bootstrap bootstrap) {
-					bootstrap.option(ChannelOption.ALLOCATOR, new PooledByteBufAllocator(false));
+					bootstrap.option(ChannelOption.ALLOCATOR, allocator);
 				}
 
 				@Override
