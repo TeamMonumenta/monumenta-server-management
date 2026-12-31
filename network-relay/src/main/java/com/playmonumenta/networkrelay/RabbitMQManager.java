@@ -24,6 +24,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 import org.jetbrains.annotations.Nullable;
 
@@ -67,6 +69,11 @@ public class RabbitMQManager {
 	 * send another heartbeat message.
 	 */
 	private Instant mLastHeartbeat = Instant.MIN;
+
+	private static final long OUTAGE_LOG_INTERVAL_SECONDS = 60;
+	private boolean mSendFailing = false;
+	private long mSendFailingSince;
+	private long mNextOutageLogSeconds;
 
 	/*
 	 * Last time a message was received from a destination.
@@ -120,7 +127,7 @@ public class RabbitMQManager {
 		}
 	}
 
-	// Must be called on primary thread
+	// Must be called on primary thread. Blocks until RabbitMQ is up.
 	protected RabbitMQManager(RabbitMQManagerAbstractionInterface abstraction, String shardName, String rabbitURI, int heartbeatInterval, int destinationTimeout, long defaultTTL) throws Exception {
 		// Once this project is running on Java 19 or higher, switch to Thread.threadId() instead
 		// (does not exist in this version)
@@ -130,6 +137,12 @@ public class RabbitMQManager {
 		mHeartbeatInterval = heartbeatInterval;
 		mDestinationTimeout = destinationTimeout;
 		mDefaultTTL = defaultTTL;
+
+		ConnectionFactory factory = new ConnectionFactory();
+		factory.setAutomaticRecoveryEnabled(true);
+		factory.setUri(rabbitURI);
+
+		mConnection = connectOnceUp(factory);
 
 		mAbstraction.startHeartbeatRunnable(() -> {
 			Instant now = Instant.now();
@@ -154,11 +167,6 @@ public class RabbitMQManager {
 			}
 		}, 2, 1);
 
-		ConnectionFactory factory = new ConnectionFactory();
-		factory.setAutomaticRecoveryEnabled(true);
-		factory.setUri(rabbitURI);
-
-		mConnection = factory.newConnection();
 		mChannel = mConnection.createChannel();
 		// Print out the reason for disconnection if it happens
 		mConnection.addShutdownListener(new RelayShutdownHandler());
@@ -355,6 +363,20 @@ public class RabbitMQManager {
 		INSTANCE = this;
 	}
 
+	/* amqp-client only reconnects by itself once it has been connected */
+	private static Connection connectOnceUp(ConnectionFactory factory) throws InterruptedException {
+		for (int attempt = 0; ; attempt++) {
+			try {
+				return factory.newConnection();
+			} catch (IOException | TimeoutException ex) {
+				if (attempt % 30 == 0) {
+					MMLog.warning("Waiting for RabbitMQ, can't start without it: " + ex);
+				}
+			}
+			Thread.sleep(1000);
+		}
+	}
+
 	protected void stop() {
 		mShutdown = true;
 		if (mConsumerAlive) {
@@ -445,11 +467,31 @@ public class RabbitMQManager {
 				/* Non-broadcast message - send to the default exchange, routing to the appropriate queue */
 				mChannel.basicPublish("", destination, properties, msg);
 			}
+			onMessageSent();
 
 			MMLog.trace("Sent message destination=" + destination + " channel=" + channel);
 			MMLog.trace(() -> "content=" + mGson.toJson(root));
 		} catch (Exception e) {
+			onSendFailed(e);
 			throw new Exception(String.format("Error sending message destination=" + destination + " channel=" + channel), e);
+		}
+	}
+
+	private synchronized void onMessageSent() {
+		mSendFailing = false;
+	}
+
+	/** Logs an exception every minute that sending through RabbitMQ keeps failing, so that it shows up in the exception tracker. */
+	private synchronized void onSendFailed(Exception ex) {
+		if (!mSendFailing) {
+			mSendFailing = true;
+			mSendFailingSince = System.nanoTime();
+			mNextOutageLogSeconds = OUTAGE_LOG_INTERVAL_SECONDS;
+		}
+		long failingSeconds = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - mSendFailingSince);
+		if (failingSeconds >= mNextOutageLogSeconds) {
+			mNextOutageLogSeconds = failingSeconds + OUTAGE_LOG_INTERVAL_SECONDS;
+			MMLog.severe("Sending through RabbitMQ has failed for " + failingSeconds + " seconds, messages to other servers are being lost", ex);
 		}
 	}
 
