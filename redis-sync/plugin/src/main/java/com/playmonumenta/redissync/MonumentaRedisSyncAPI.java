@@ -331,6 +331,13 @@ public class MonumentaRedisSyncAPI {
 			return;
 		}
 
+		if (!RedisAPI.getInstance().isReady()) {
+			/* Their lease may have run out by now, so the target could load them before the final save made here arrives */
+			MMLog.warning("Not transferring player=" + player.getName() + " to " + target + ": redis is not available");
+			player.sendMessage(Component.text("Can't change servers right now. Please try again in a minute.", NamedTextColor.RED));
+			return;
+		}
+
 		/* Scheduled for removal: deprecated transfer events, kept only for plugins built against older versions */
 		if (!callLegacyTransferEvents(player, target)) {
 			return;

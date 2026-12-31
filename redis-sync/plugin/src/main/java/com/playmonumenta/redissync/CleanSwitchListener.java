@@ -68,6 +68,13 @@ public class CleanSwitchListener {
 		if (current == null || current.getServer().equals(target)) {
 			return;
 		}
+		if (!RedisAPI.getInstance().isReady()) {
+			/* No shard can load them until redis is back, not even the one they are on */
+			MMLog.warning("Not moving " + player.getUsername() + " to " + target.getServerInfo().getName() + ": redis is not available");
+			event.setResult(ServerPreConnectEvent.ServerResult.denied());
+			player.sendMessage(Component.text("Can't change servers right now. Please try again in a minute.", NamedTextColor.RED));
+			return;
+		}
 		/* Velocity's own switch connects the target before leaving the source, which would wait on the lease: deny it and switch ourselves */
 		event.setResult(ServerPreConnectEvent.ServerResult.denied());
 		Switch sw = new Switch();
@@ -100,6 +107,10 @@ public class CleanSwitchListener {
 			return;
 		}
 		Player player = connection.getPlayer();
+		if (!RedisAPI.getInstance().isReady()) {
+			MMLog.warning("Ignoring reconnect of " + player.getUsername() + ": redis is not available");
+			return;
+		}
 		Switch sw = new Switch();
 		if (mSwitches.putIfAbsent(player.getUniqueId(), sw) != null) {
 			MMLog.warning("Ignoring reconnect of " + player.getUsername() + ": a clean switch is under way");
