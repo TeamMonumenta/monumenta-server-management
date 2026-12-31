@@ -791,10 +791,12 @@ public class PlayerState {
 	public void setPronouns(List<String> newPronouns) {
 		mPronouns.clear();
 		mPronouns.addAll(newPronouns);
+		RemotePlayerAPI.refreshPlayer(mPlayerId);
 	}
 
 	public void resetPronouns() {
 		mPronouns.clear();
+		RemotePlayerAPI.refreshPlayer(mPlayerId);
 	}
 
 	public Component profileMessageComponent() {
