@@ -11,34 +11,25 @@ import java.nio.file.Path;
 import java.util.Set;
 
 /*
- * Copies a Minecraft world folder in-process while regenerating every entity UUID, so the copy can
- * be loaded alongside its template without UUID collisions. Neither world is loaded by Bukkit.
+ * Copies a world folder and gives all entities new UUIDs, so the copy can be loaded at the same time as its template.
+ * The world must not be loaded while it's being copied.
  *
- * Only level.dat, region/, entities/ and monumenta/ cross over; anything else is dropped with a
- * warning, including entries a future Minecraft version may add. The rest of a world folder is the
- * server's private record of *this* world (session.lock, uid.dat) or state it rebuilds on demand
- * (poi/, data/), neither of which a copy may inherit.
- *
- * Region and entity chunks are streamed one at a time (RegionFileRewriter); monumenta/ is copied as
- * raw bytes. Assumes the modern single-dimension layout; other layouts fail loudly.
+ * Only copies level.dat, region/, entities/ and monumenta/. Everything else is left out with a warning, even if it's
+ * something new that a later Minecraft version needs. That includes data/, so forceloaded chunks are lost. uid.dat has
+ * to be left out, because Bukkit won't load two worlds that have the same one.
  */
 public final class WorldCopier {
-	// Copied verbatim; region/ and entities/ are handled separately because their chunks are
-	// rewritten. Any other top-level directory, and any file other than level.dat, is dropped.
-	private static final Set<String> RAW_COPIED_DIRS = Set.of("monumenta");
+	private static final Set<String> UNMODIFIED_DIRS = Set.of("monumenta");
 
 	private WorldCopier() {
 	}
 
-	// Copies source to dest, regenerating all entity UUIDs and setting level.dat LevelName
-	// to the destination folder name.
-	public static void copyWorldRegenUuids(Path source, Path dest) throws IOException {
-		MMLog.trace("WorldCopier: copyWorldRegenUuids source=" + source + " dest=" + dest);
-		// Reject unsupported (multi-dimension/nested) layouts before copying anything - fail fast
-		// rather than partway through copying gigabytes of region data.
+	/** Replaces dest if it exists, and deletes it again if the copy fails. Slow, call async. */
+	public static void copyWorldWithNewUuids(Path source, Path dest) throws IOException {
+		MMLog.trace("WorldCopier: copyWorldWithNewUuids source=" + source + " dest=" + dest);
 		validateSingleDimension(source);
 
-		// Start from a clean slate so retries after a partial failure don't trip over leftover files.
+		// The server may have crashed during an earlier copy
 		if (Files.exists(dest)) {
 			FileUtils.deleteRecursively(dest);
 		}
@@ -50,25 +41,24 @@ public final class WorldCopier {
 					Path target = dest.resolve(name);
 					if (Files.isDirectory(entry)) {
 						if (name.equals("entities")) {
-							RegionFileRewriter.rewriteDir(entry, target, RegionKind.ENTITIES);
+							RegionFileRewriter.copyWithNewUuids(entry, target, RegionKind.ENTITIES);
 						} else if (name.equals("region")) {
-							RegionFileRewriter.rewriteDir(entry, target, RegionKind.REGION);
-						} else if (RAW_COPIED_DIRS.contains(name)) {
-							copyTreeRaw(entry, target);
+							RegionFileRewriter.copyWithNewUuids(entry, target, RegionKind.REGION);
+						} else if (UNMODIFIED_DIRS.contains(name)) {
+							copyDirectory(entry, target);
 						} else {
 							MMLog.warning("WorldCopier: skipping non-whitelisted directory " + entry);
 						}
 					} else if (name.equals("level.dat")) {
-						copyLevelDat(entry, target, dest.getFileName().toString());
+						copyLevelDatWithNewName(entry, target, dest.getFileName().toString());
 					} else {
 						MMLog.warning("WorldCopier: skipping non-whitelisted file " + entry);
 					}
 				}
 			}
-			MMLog.trace("WorldCopier: copyWorldRegenUuids completed for dest=" + dest);
+			MMLog.trace("WorldCopier: copyWorldWithNewUuids completed for dest=" + dest);
 		} catch (IOException | RuntimeException | Error ex) {
-			MMLog.trace("WorldCopier: copyWorldRegenUuids failed for dest=" + dest + ": " + ex);
-			// Don't leave a half-written world behind; it would block the next attempt and is invalid anyway.
+			MMLog.trace("WorldCopier: copyWorldWithNewUuids failed for dest=" + dest + ": " + ex);
 			try {
 				FileUtils.deleteRecursively(dest);
 			} catch (IOException cleanupEx) {
@@ -78,9 +68,7 @@ public final class WorldCopier {
 		}
 	}
 
-	// Rejects any entities/ or region/ folder below the top level, which means a bundled dimension
-	// the copier does not walk - its chunks would be copied with their UUIDs intact. Directories
-	// only, no file reads, and it runs before anything is written.
+	// Only the dimension at the top of the folder is copied. Any others would be missing from the copy, so refuse those worlds.
 	private static void validateSingleDimension(Path source) throws IOException {
 		try (DirectoryStream<Path> entries = Files.newDirectoryStream(source)) {
 			for (Path entry : entries) {
@@ -109,22 +97,20 @@ public final class WorldCopier {
 		}
 	}
 
-	// Bukkit keys a loaded world by LevelName, so a copy keeping the template's name would collide
-	// with the template and with every sibling instance.
-	private static void copyLevelDat(Path src, Path dst, String destWorldName) throws IOException {
+	// Bukkit also sets LevelName to the folder name when it loads a world, so an old name here does no harm
+	private static void copyLevelDatWithNewName(Path src, Path dst, String destWorldName) throws IOException {
 		ReadWriteNBT nbt = WorldStorageAdapters.get().readNbtFile(src);
 		nbt.getOrCreateCompound("Data").setString("LevelName", destWorldName);
 		WorldStorageAdapters.get().writeNbtFile(dst, nbt);
 	}
 
-	// Recursively copies a subtree as raw bytes. Fails if the destination already exists.
-	private static void copyTreeRaw(Path srcDir, Path dstDir) throws IOException {
+	private static void copyDirectory(Path srcDir, Path dstDir) throws IOException {
 		Files.createDirectories(dstDir);
 		try (DirectoryStream<Path> entries = Files.newDirectoryStream(srcDir)) {
 			for (Path entry : entries) {
 				Path target = dstDir.resolve(entry.getFileName().toString());
 				if (Files.isDirectory(entry)) {
-					copyTreeRaw(entry, target);
+					copyDirectory(entry, target);
 				} else {
 					Files.copy(entry, target);
 				}

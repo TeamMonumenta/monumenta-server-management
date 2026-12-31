@@ -7,8 +7,7 @@ import org.bukkit.Bukkit;
 import org.jetbrains.annotations.Nullable;
 
 /*
- * Loads the WorldStorageAdapter matching the running server, following the same
- * CraftBukkit-package-version convention as MonumentaRedisSync's VersionAdapter.
+ * Finds the WorldStorageAdapter for this server's version, the same way MonumentaRedisSync finds its VersionAdapter
  */
 public final class WorldStorageAdapters {
 	private static @Nullable WorldStorageAdapter mAdapter = null;
@@ -16,7 +15,7 @@ public final class WorldStorageAdapters {
 	private WorldStorageAdapters() {
 	}
 
-	// Resolves the adapter for the running server version. Throws if this version is unsupported.
+	/** Throws if there is no adapter for this server's version */
 	public static void load() {
 		String packageName = Bukkit.getServer().getClass().getPackage().getName();
 		String version = packageName.substring(packageName.lastIndexOf('.') + 1);
@@ -26,7 +25,7 @@ public final class WorldStorageAdapters {
 		} catch (ReflectiveOperationException | ClassCastException ex) {
 			throw new IllegalStateException("No world storage adapter for server version " + version, ex);
 		}
-		// NBT-API's first-use reflection setup is not thread safe, and world copies run async.
+		// NBT-API sets itself up when it's first used. That isn't thread safe, so do it now and not in an async copy.
 		NBT.preloadApi();
 		MMLog.info("Loaded world storage adapter for " + version);
 	}

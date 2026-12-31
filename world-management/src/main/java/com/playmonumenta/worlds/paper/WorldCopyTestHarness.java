@@ -11,19 +11,17 @@ import java.util.List;
 import org.apache.logging.log4j.Level;
 
 /*
- * Test harness for WorldCopier, driven by world_copy_tests/run_java_test.py.
+ * Runs WorldCopier for world_copy_tests/run_java_test.py, without needing Redis.
  *
- * When MONUMENTA_WORLD_COPY_TEST is set, WorldManagementPlugin.onLoad() delegates here instead of
- * starting normally. Every fixture is copied from the inputs dir to the outputs dir, then the JVM halts.
- * Running in onLoad (before any onEnable) means no runtime dependencies - notably Redis - are needed.
- * Output correctness is validated afterward by validate.py; this only reports whether the copy threw.
+ * If MONUMENTA_WORLD_COPY_TEST is set, WorldManagementPlugin.onLoad() calls this. It copies every world in the inputs
+ * folder and then stops the server. It has to be in onLoad(), because MonumentaRedisSync connects to Redis when it's
+ * enabled. This only checks that copying doesn't throw. validate.py looks at the copies afterwards.
  */
 public final class WorldCopyTestHarness {
 	private static final String ENABLE_ENV = "MONUMENTA_WORLD_COPY_TEST";
 	private static final String INPUTS_ENV = "MONUMENTA_WORLD_COPY_TEST_INPUTS";
 	private static final String OUTPUTS_ENV = "MONUMENTA_WORLD_COPY_TEST_OUTPUTS";
-	// Optional: TRACE|DEBUG|INFO|WARN|ERROR; raises the WorldManagement log level (e.g. to see
-	// WorldCopier's per-chunk MMLog.trace output)
+	// Optional: TRACE|DEBUG|INFO|WARN|ERROR. With TRACE, WorldCopier logs every region file.
 	private static final String LOG_LEVEL_ENV = "MONUMENTA_WORLD_COPY_TEST_LOG_LEVEL";
 	private static final String LOG_PREFIX = "[world-copy-test] ";
 
@@ -32,7 +30,7 @@ public final class WorldCopyTestHarness {
 		return value != null && !value.isEmpty();
 	}
 
-	// Copies every fixture, logs per-fixture results, and halts the JVM. Never returns.
+	/** Never returns, because it stops the server */
 	public static void runAndExit() {
 		int exitCode;
 		try {
@@ -41,7 +39,6 @@ public final class WorldCopyTestHarness {
 			MMLog.severe(LOG_PREFIX + "harness aborted", ex);
 			exitCode = 2;
 		}
-		// Server is stopped mid-startup deliberately; nothing else has loaded yet.
 		System.exit(exitCode);
 	}
 
@@ -67,7 +64,7 @@ public final class WorldCopyTestHarness {
 		for (Path fixture : fixtures) {
 			String name = fixture.getFileName().toString();
 			try {
-				WorldCopier.copyWorldRegenUuids(fixture, outputs.resolve(name));
+				WorldCopier.copyWorldWithNewUuids(fixture, outputs.resolve(name));
 				MMLog.info(LOG_PREFIX + "PASS " + name);
 				passed++;
 			} catch (IOException | RuntimeException | Error ex) {

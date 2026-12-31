@@ -56,13 +56,10 @@ public class WorldManagementListener implements Listener {
 		return instance;
 	}
 
-	/*
-	 * Fix player respawn locations being in the overworld when actually instanced
-	 */
+	/* Without this, players could respawn in the main world instead of in their instance */
 	@EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
 	public void playerRespawnEvent(PlayerRespawnEvent event) {
 		if (!WorldManagementPlugin.isSortWorldByScoreOnRespawn()) {
-			/* Not instanced, don't modify respawn location */
 			return;
 		}
 
@@ -84,10 +81,9 @@ public class WorldManagementListener implements Listener {
 		try {
 			World world = MonumentaWorldManagementAPI.ensureWorldLoaded(worldName, templateName);
 
-			// RESPAWN: The player is respawning in this world after having (probably) died there
 			if (info.getRespawnInstanceCommand() != null) {
 				Bukkit.getScheduler().runTaskLater(mPlugin, () -> {
-					// Note that this will run after the player has been moved to the correct world, since it runs a tick later
+					// This is a tick later, so the player is in the right world by now
 					if (Bukkit.getOnlinePlayers().contains(player)) {
 						MMLog.debug("Running respawn command on player=" + player.getName() + " thread=" + Thread.currentThread().getName());
 						Bukkit.getServer().dispatchCommand(Bukkit.getConsoleSender(), "execute as " + player.getUniqueId() + " at @s run " + info.getRespawnInstanceCommand());
@@ -96,7 +92,6 @@ public class WorldManagementListener implements Listener {
 			}
 
 			if (!event.getRespawnLocation().getWorld().equals(world)) {
-				/* Modify the event so the player respawns on this same world at spawn */
 				event.setRespawnLocation(world.getSpawnLocation());
 			}
 		} catch (Exception ex) {
@@ -107,12 +102,13 @@ public class WorldManagementListener implements Listener {
 	}
 
 	/*
-	 * World each player is being placed into while they log in, from PlayerSpawnLocationEvent until PlayerJoinEvent.
-	 * On 1.20.4 both events fire in the same synchronous call (PlayerList.placeNewPlayer), which also adds the player
-	 * to the world, so the unload task can never see an entry here.
-	 * Upgrading: newer Paper chooses the spawn location during the configuration phase (AsyncPlayerSpawnLocationEvent,
-	 * off the main thread), possibly ticks before the player is in the world. If the join world is chosen there, this
-	 * must be redone: thread safe, and keeping the world recorded until the player is actually in it.
+	 * The world each player is about to join, so that it isn't unloaded before they are in it.
+	 *
+	 * On 1.20.4 this is always empty when the unload task runs, because PlayerList.placeNewPlayer calls both events and
+	 * adds the player to the world without a break in between. Newer versions of Paper choose the spawn location earlier,
+	 * in AsyncPlayerSpawnLocationEvent. That one isn't on the main thread, and the player may only be in the world some
+	 * ticks later. If the world is picked there after an update, this has to be thread safe, and the entry has to stay
+	 * until the player is really in the world.
 	 */
 	public final Map<UUID, String> mJoiningPlayerWorlds = new HashMap<>();
 
@@ -128,7 +124,7 @@ public class WorldManagementListener implements Listener {
 			String lastSavedWorldName = event.getLastSavedWorldName();
 
 			if (lastSavedWorldName != null) {
-				// If not an instanced server, still try to load the player's last world & put them there
+				// Their last world may have been unloaded since then
 				try {
 					World world = MonumentaWorldManagementAPI.ensureWorldLoaded(lastSavedWorldName, null);
 					event.setWorld(world);
@@ -141,7 +137,7 @@ public class WorldManagementListener implements Listener {
 		} else {
 			MMLog.debug("playerJoinSetWorldEvent: player=" + player.getName() + " Attempting to sort the player by world");
 			try {
-				sortWorld = getSortWorld(player);
+				sortWorld = getOrLoadSortWorld(player);
 				event.setWorld(sortWorld);
 				MMLog.debug("playerJoinSetWorldEvent: player=" + player.getName() + " sorted the player by score into " + sortWorld.getName());
 			} catch (Exception ex) {
@@ -153,7 +149,7 @@ public class WorldManagementListener implements Listener {
 		ContentData contentData = MonumentaRedisSyncAPI.getPlayerContentData(player);
 		World expectedContentWorld;
 		try {
-			expectedContentWorld = getSortWorld(player, info);
+			expectedContentWorld = getOrLoadSortWorld(player, info);
 		} catch (Exception ignored) {
 			expectedContentWorld = null;
 		}
@@ -163,7 +159,7 @@ public class WorldManagementListener implements Listener {
 			sortWorld != null && expectedContentWorld != null &&
 			expectedContentWorld.getName().equals(sortWorld.getName())
 		) {
-			preprocessArrivalContentData(player, contentData, sortWorld.getName(), true);
+			setArrivalLocation(player, contentData, sortWorld.getName(), true);
 		}
 
 		if (WorldManagementPlugin.getNotifyWorldPermission() != null && player.hasPermission(WorldManagementPlugin.getNotifyWorldPermission())) {
@@ -176,7 +172,7 @@ public class WorldManagementListener implements Listener {
 	}
 
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
-	public void playerInitialSpawnEvent(PlayerSpawnLocationEvent event) {
+	public void recordJoiningWorld(PlayerSpawnLocationEvent event) {
 		// get world
 		final var loc = event.getSpawnLocation();
 		final var world = loc.getWorld();
@@ -189,7 +185,7 @@ public class WorldManagementListener implements Listener {
 	}
 
 	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = false)
-	public void playerJoinedEvent(PlayerJoinEvent event) {
+	public void forgetJoiningWorld(PlayerJoinEvent event) {
 		mJoiningPlayerWorlds.remove(event.getPlayer().getUniqueId());
 	}
 
@@ -210,7 +206,7 @@ public class WorldManagementListener implements Listener {
 		}
 		World expectedContentWorld;
 		try {
-			expectedContentWorld = getSortWorld(player, info);
+			expectedContentWorld = getOrLoadSortWorld(player, info);
 		} catch (Exception ignored) {
 			expectedContentWorld = null;
 		}
@@ -219,7 +215,7 @@ public class WorldManagementListener implements Listener {
 			expectedContentWorld != null && expectedContentWorld.getName().equals(player.getWorld().getName())
 		);
 		if (processContentData) {
-			processEphemeralContentData(player, contentData, oldWorld.getName());
+			applyOneTimeContentData(player, contentData, oldWorld.getName());
 		}
 
 		String instanceObjective = info.getInstanceObjective();
@@ -247,10 +243,9 @@ public class WorldManagementListener implements Listener {
 
 		String command;
 		if (firstJoin) {
-			// JOIN: The player is joining this world for the first time
+			// This also happens if they come back from a different instance, since only the last one is stored
 			command = info.getJoinInstanceCommand();
 		} else {
-			// REJOIN: The player is joining this world after having most recently left this world
 			command = info.getRejoinInstanceCommand();
 		}
 		if (command != null) {
@@ -259,7 +254,7 @@ public class WorldManagementListener implements Listener {
 		}
 	}
 
-	/* Every connection past login ends here, including one that never got as far as joining */
+	/* For players who disconnect before PlayerJoinEvent */
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
 	public void playerSessionEndEvent(PlayerSessionEndEvent event) {
 		mJoiningPlayerWorlds.remove(event.getPlayer().getUniqueId());
@@ -344,7 +339,7 @@ public class WorldManagementListener implements Listener {
 	 * @return A future indicating the application of the arrival location, and any other pre-teleport data
 	 */
 	@SuppressWarnings("SameParameterValue") // isLocalWorld will be false when handling other shards later
-	protected CompletableFuture<Void> preprocessArrivalContentData(Player player, ContentData contentData, String arrivalWorld, boolean isLocalWorld) {
+	protected CompletableFuture<Void> setArrivalLocation(Player player, ContentData contentData, String arrivalWorld, boolean isLocalWorld) {
 		OptionalLocation arrivalLocation = contentData.getArrivalLocation();
 		if (arrivalLocation == null) {
 			return CompletableFuture.completedFuture(null);
@@ -363,7 +358,7 @@ public class WorldManagementListener implements Listener {
 		return future;
 	}
 
-	protected void processEphemeralContentData(Player player, ContentData contentData, String returnWorld) {
+	protected void applyOneTimeContentData(Player player, ContentData contentData, String returnWorld) {
 		// Player is joining the content they're assigned to;
 		// check for any post-arrival data, apply it, then clear temporary data
 
@@ -423,7 +418,7 @@ public class WorldManagementListener implements Listener {
 									MMLog.info("Unloaded world " + world.getName());
 								}
 							});
-							// Even though it hasn't unloaded yet, reset its idle time so it won't attempt to unload constantly
+							// If this failed, don't try again every 10 seconds
 							worldIdleTimes.put(world.getUID(), 0);
 						} else {
 							worldIdleTimes.put(world.getUID(), idleTime);
@@ -434,36 +429,19 @@ public class WorldManagementListener implements Listener {
 		}
 	}
 
-	/**
-	 * Gets the world where a player should be sorted to based on their content and instance score.
-	 * <p>
-	 * Will not actually put the player on this world - need to do this and then also set their location data.
-	 * <p>
-	 * XXX: This should only be called as a precursor to moving the player to this world immediately afterward on this same tick, otherwise the join/rejoin functions will be called incorrectly!
-	 * <p>
-	 * Must be called from the main thread
-	 * @param player The player whose sorted world we wish to identify
-	 * @return The world the player should be sorted to
-	 * @throws Exception The player's score is negative, the world failed to load, or the plugin hasn't started. Will trigger instance pregeneration if applicable.
-	 */
-	protected World getSortWorld(Player player) throws Exception {
-		return getSortWorld(player, WorldManagementPlugin.getContentInfo(player));
+	/** Same as {@link #getOrLoadSortWorld(Player, ContentInfo)}, with the player's current content */
+	protected World getOrLoadSortWorld(Player player) throws Exception {
+		return getOrLoadSortWorld(player, WorldManagementPlugin.getContentInfo(player));
 	}
 
 	/**
-	 * Gets the world where a player should be sorted to for specific content based on their instance score.
-	 * <p>
-	 * Will not actually put the player on this world - need to do this and then also set their location data.
-	 * <p>
-	 * XXX: This should only be called as a precursor to moving the player to this world immediately afterward on this same tick, otherwise the join/rejoin functions will be called incorrectly!
+	 * Gets the player's world for this content, and loads or creates it if needed. Doesn't move the player.
+	 * If they have no instance, this is the main world.
 	 * <p>
 	 * Must be called from the main thread
-	 * @param player The player whose sorted world we wish to identify
-	 * @param info The specific content info to check against, which may not be their current content
-	 * @return The world the player should be sorted to
-	 * @throws Exception The player's score is negative, the world failed to load, or the plugin hasn't started. Will trigger instance pregeneration if applicable.
+	 * @throws Exception If info is null, or the world can't be loaded or created
 	 */
-	protected World getSortWorld(Player player, @Nullable ContentInfo info) throws Exception {
+	protected World getOrLoadSortWorld(Player player, @Nullable ContentInfo info) throws Exception {
 		if (info == null) {
 			throw new Exception("Tried to get sort world for player but no instancing content info exists");
 		}
