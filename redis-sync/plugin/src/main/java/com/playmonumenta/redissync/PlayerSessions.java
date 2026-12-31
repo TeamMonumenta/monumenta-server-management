@@ -34,24 +34,19 @@ import org.bukkit.plugin.Plugin;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * Every player's {@link PlayerSession} on this shard, and the login and disconnect handling that
- * starts and ends them. This decides whether a load event may load and a save event may save;
- * {@link DataEventListener} does the loading and saving.
+ * Starts and ends the {@link PlayerSession} of every player on this shard, and decides whether a load or
+ * save event may go ahead. {@link DataEventListener} does the loading and saving.
  *
- * <p>A login starts at AsyncPlayerPreLoginEvent, which waits for the player's previous session
- * here to finish (its connection closed, and every write it made committed), then takes the
- * session lease and reads everything the login loads. The session starts at the first load
- * event, saves from the tick after PlayerJoinEvent, and ends at PlayerConnectionCloseEvent, which
- * Paper fires after the final save. The ended session stays here until its writes have
- * committed, for a reconnect to wait on.
+ * <p>A login waits in AsyncPlayerPreLoginEvent until the player's previous session here is over and saved. It
+ * then takes their {@link SessionLease}, which waits for other shards to finish with them, and reads all their
+ * data. The session starts at the first load event. It is saved from the tick after PlayerJoinEvent, and
+ * ends at PlayerConnectionCloseEvent, which comes after the final save. It stays in here until redis has
+ * answered all its writes, so that a quick reconnect can wait for them.
  *
- * <p>The close event carries only a UUID, which is ambiguous only when a second connection for
- * the account gets past pre-login while the first is still here, which Velocity never causes.
- * The second connection is refused, and its close is told apart from the first's where possible;
- * where not, the first is refused too. The worst case is a refused login, never unsaved play.
- *
- * <p>The static methods are the entry points for the rest of the plugin; the instance methods
- * serve {@link DataEventListener}.
+ * <p>PlayerConnectionCloseEvent only has a UUID. If two connections for one account ever got in at the same
+ * time, there may be no way to tell which one closed. Velocity shouldn't let that happen. If it does, the second one
+ * is refused, and in the worst case the first one too. Refusing a login is better than letting somebody play
+ * without being saved.
  */
 public final class PlayerSessions implements Listener {
 	private static final Component LOAD_ERROR_MSG =
@@ -61,32 +56,33 @@ public final class PlayerSessions implements Listener {
 
 	private final Plugin mPlugin;
 	private final VersionAdapter mAdapter;
-	/* Each player's current session; an ended one until its writes have committed */
+	/* Includes ended sessions that still have writes on the way */
 	private final ConcurrentMap<UUID, PlayerSession> mSessions = new ConcurrentHashMap<>();
 
 	/*
-	 * Logins let through pre-login whose session has not started yet. Guarded by this.
+	 * Logins that passed pre-login but haven't loaded anything yet. Guarded by this.
 	 *
-	 * Only these start a session: NPC plugins construct fake players, which fire load events but
-	 * never a connection close, so their session would never end. A login that drops before
-	 * loading leaves no session to close either, so a pending login expires, rather than wait for a
-	 * later fake player with the UUID to start a session that never ends.
+	 * Only these logins get a session. NPC plugins create fake players which fire load events but never close,
+	 * so their session would never end. If a login drops before it loads, there is no event for it. That's why
+	 * these expire, or a fake player with the same UUID could use one much later.
 	 */
 	private final Map<UUID, PendingLogin> mPendingLogins = new HashMap<>();
 	private long mPendingLoginTimeoutMillis = 60_000;
-	/* Player data writes made outside any session (stashes, offline edits), for shutdown to wait on */
+	/* Writes made outside any session, such as stashes and offline edits. Shutdown waits for them. */
 	private final Set<CompletableFuture<?>> mOtherWrites = ConcurrentHashMap.newKeySet();
 
-	/* Guarded by PlayerSessions */
+	/* Guarded by the PlayerSessions instance */
 	private static final class PendingLogin {
-		/* Which pre-login made it */
 		private final AsyncPlayerPreLoginEvent mEvent;
-		/* Null with saving disabled */
+		/* Null if saving is disabled */
 		private final @Nullable LoginData mData;
 		private final long mExpiresAt;
-		/* The server has been handed the stats, which must happen before the session starts */
+		/*
+		 * Whether the server got the stats in mData. If not, it's using its own stats file, and saving that would
+		 * ruin the real stats.
+		 */
 		private boolean mStatsLoaded = false;
-		/* Another session holds the lease */
+		/* Another session took the lease */
 		private boolean mLost = false;
 
 		private PendingLogin(AsyncPlayerPreLoginEvent event, @Nullable LoginData data, long expiresAt) {
@@ -101,10 +97,10 @@ public final class PlayerSessions implements Listener {
 		mAdapter = adapter;
 		INSTANCE = this;
 
-		/* From the main thread, so a hung shard stops renewing too */
+		/* On the main thread on purpose. If the shard hangs, its leases have to run out. */
 		Bukkit.getScheduler().runTaskTimer(plugin, this::renewLeases, SessionLease.HEARTBEAT_TICKS, SessionLease.HEARTBEAT_TICKS);
 
-		/* Anyone online as the plugin starts (it was reloaded under them) has no session, so would never be saved */
+		/* Players who were online during a plugin reload have no session and would never be saved */
 		if (!BukkitConfigAPI.getSavingDisabled() && !Bukkit.getOnlinePlayers().isEmpty()) {
 			MMLog.severe("Players are online as the plugin starts; kicking them, as their data would not be saved");
 			Bukkit.getScheduler().runTask(plugin, () -> {
@@ -121,7 +117,7 @@ public final class PlayerSessions implements Listener {
 		return mPlugin;
 	}
 
-	/** Schedules work on the main thread from any thread, unless the plugin is being disabled, when there is no one left to do it for */
+	/** Can be called from any thread. Does nothing if the plugin is already disabled. */
 	static void runOnMainThread(Runnable task) {
 		if (!INSTANCE.mPlugin.isEnabled()) {
 			MMLog.trace("Dropping main thread task scheduled while the plugin is disabled");
@@ -137,23 +133,22 @@ public final class PlayerSessions implements Listener {
 		return session == null || session.isEnded() ? null : session;
 	}
 
-	/** The open session for this exact Player object, or null if there is none or it is another connection's */
+	/** Null if there is no open session, or if it belongs to another connection of the same player */
 	@Nullable PlayerSession current(Player player) {
 		PlayerSession session = active(player.getUniqueId());
 		return session != null && session.belongsTo(player) ? session : null;
 	}
 
 	/**
-	 * The session a connection's load event should load into, or null if it must load nothing: a
-	 * fake player, or a connection refused here, which is kicked. Paper fires the advancement load
-	 * first, as the player is constructed, and the playerdata load later, so either may start the
-	 * session; a datapack reload re-fires the advancement load for a player already playing.
+	 * Returns the session to load into, and starts it if this is the first load event of a login. The session
+	 * may already have failed or ended, so check {@link PlayerSession#isLive}. Null for fake players and for
+	 * connections that are refused here.
 	 */
 	@Nullable PlayerSession sessionForLoad(Player player) {
 		UUID uuid = player.getUniqueId();
 		PlayerSession existing = mSessions.get(uuid);
 		if (existing != null && existing.belongsTo(player)) {
-			/* Possibly ended, if another connection's close (which carries only the UUID) was taken for this one's: then it does not load */
+			/* This may have ended already, if another connection's close event was mistaken for this one's */
 			return existing;
 		}
 		if (existing != null && !existing.isEnded()) {
@@ -169,12 +164,15 @@ public final class PlayerSessions implements Listener {
 			}
 		}
 		if (login == null) {
-			/* A fake player from an NPC plugin, say, or a login that never loaded in time */
+			/* Probably a fake player from an NPC plugin, or a login that took too long to load */
 			MMLog.debug(() -> "Not loading " + player.getName() + " uuid=" + uuid + ", who has no pending login");
 			return null;
 		}
 		if (existing != null && existing.hasPendingWrites()) {
-			/* Pre-login waits for these, so this is a bug; the previous session stays, for the next login to wait on */
+			/*
+			 * Pre-login waits for these, so getting here is a bug. Keep the previous session so that the next login
+			 * still waits for it.
+			 */
 			releasePendingLease(uuid, login);
 			return refuse(player, "the previous session's saves are still in flight, so loading now would read stale data");
 		}
@@ -182,7 +180,7 @@ public final class PlayerSessions implements Listener {
 			: login.mData != null && !login.mStatsLoaded ? "the server did not load the stats read for this login" : null;
 		if (failure != null) {
 			releasePendingLease(uuid, login);
-			/* Kept, though failed, so PlayerLoginEvent refuses the connection */
+			/* Too early to kick here, so keep the failed session for PlayerLoginEvent to refuse */
 			PlayerSession failed = new PlayerSession(player, null);
 			mSessions.put(uuid, failed);
 			abortLoad(failed, failure);
@@ -194,7 +192,7 @@ public final class PlayerSessions implements Listener {
 		return session;
 	}
 
-	/* For a login that will not load. Does nothing if another session has taken the lease */
+	/* For a login that will never load. Safe to call if another session has the lease by now. */
 	private static void releasePendingLease(UUID uuid, @Nullable PendingLogin login) {
 		if (login != null && login.mData != null) {
 			MMLog.debug(() -> "Releasing session lease of a login that will not load uuid=" + uuid);
@@ -203,9 +201,11 @@ public final class PlayerSessions implements Listener {
 	}
 
 	/**
-	 * What the pending login for this player read, for the server's stats load, which carries only a
-	 * UUID and fires before the session starts. Null if no login is pending, or saving is disabled.
-	 * Not taken: another plugin may read the stats of the same UUID first, and each gets the same.
+	 * The server loads stats before there is a Player, so only the UUID is known. Null if no login is pending
+	 * or saving is disabled.
+	 *
+	 * <p>This leaves the login pending. Another plugin may ask for the stats of the same UUID first, and the
+	 * real login still needs them after that.
 	 */
 	synchronized @Nullable LoginData loginDataForStats(UUID uuid) {
 		PendingLogin login = pendingLogin(uuid);
@@ -222,10 +222,7 @@ public final class PlayerSessions implements Listener {
 		return null;
 	}
 
-	/**
-	 * Fails a load that cannot safely complete, so nothing the session holds is ever saved over the
-	 * player's good data, and kicks the player. The session ends when the connection closes.
-	 */
+	/** Fails the session so that it can never save over good data, and kicks the player */
 	void abortLoad(PlayerSession session, String reason) {
 		Player player = session.getPlayer();
 		MMLog.severe("Aborting load for player=" + player.getName() + " uuid=" + player.getUniqueId() + ": " + reason + ". Kicking to prevent data loss!");
@@ -233,7 +230,7 @@ public final class PlayerSessions implements Listener {
 		runOnMainThread(() -> player.kick(LOAD_ERROR_MSG));
 	}
 
-	/** The session a save event should save into, or null if it must be skipped */
+	/** Null if this save must be skipped */
 	@Nullable PlayerSession sessionForSave(Player player, String what) {
 		String playerName = player.getName();
 		PlayerSession session = current(player);
@@ -255,8 +252,8 @@ public final class PlayerSessions implements Listener {
 	/* ******************* Login ******************* */
 
 	/*
-	 * The first event of a login, on an async thread before anything loads: the one place a login
-	 * can wait for the player's previous connection here to be over.
+	 * Pre-login runs on an async thread, so this is the only place where a login can wait for the player's old
+	 * connection
 	 */
 	@EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = false)
 	public void waitForPreviousSession(AsyncPlayerPreLoginEvent event) {
@@ -272,13 +269,11 @@ public final class PlayerSessions implements Listener {
 		}
 
 		/*
-		 * A player reconnecting straight after leaving can get here before their previous connection
-		 * has closed, or before its final save has committed. Loading now would hand them the save
-		 * before that one, which they would then save back over their progress.
+		 * Somebody who reconnects quickly can get here before their final save is in redis. Loading now would
+		 * give them older data, which would later be saved over their progress.
 		 *
-		 * If the previous connection is still open (the client dropped and came back before this
-		 * server noticed), the newest login wins, as in vanilla. It is closed here, before this login
-		 * loads anything, so that its final save is what this login gets.
+		 * Their old connection may even still be open, if the client dropped and the server hasn't noticed. The
+		 * newest login wins, as in vanilla, but the old one has to close before this login loads anything.
 		 */
 		PlayerSession previous = mSessions.get(uuid);
 		if (previous != null) {
@@ -304,11 +299,10 @@ public final class PlayerSessions implements Listener {
 	}
 
 	/*
-	 * Closes a previous connection for a player who is logging in again. One playing is kicked, which
-	 * saves it as any disconnect does. One still loading has nothing worth saving and may not be
-	 * kickable yet (there is no game connection during configuration), so it is failed: it never
-	 * saves, and is kicked as soon as it joins. Either way its session ends when the connection
-	 * closes, which the new login is waiting for.
+	 * Kicking a player who is in the game saves them as usual. One who is still loading has nothing worth
+	 * saving, and during the configuration phase a kick does nothing. Mark that session as failed so that it never
+	 * saves, and playerJoinEvent kicks them if they get that far. The new login waits until the old connection
+	 * has closed.
 	 */
 	private void supersede(PlayerSession session) {
 		if (session.isEnded()) {
@@ -321,8 +315,8 @@ public final class PlayerSessions implements Listener {
 	}
 
 	/*
-	 * Takes the lease, waiting for the previous session anywhere to release it, and reads the login's
-	 * data with it. After waitForPreviousSession, whose release it may need.
+	 * Has to run after waitForPreviousSession. An old connection on this shard may still hold the lease, and
+	 * that's what closes it.
 	 */
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
 	public void acquireLease(AsyncPlayerPreLoginEvent event) {
@@ -331,8 +325,8 @@ public final class PlayerSessions implements Listener {
 			return;
 		}
 		/*
-		 * The newest login wins, as over a session here. An earlier one that has not loaded has most
-		 * likely dropped, which nothing reports, and this one would wait for its lease until it expires.
+		 * An earlier login that never loaded has probably dropped, but there is no event for that. Release its
+		 * lease, or this login has to wait for it to expire.
 		 */
 		PendingLogin earlier;
 		synchronized (this) {
@@ -352,7 +346,10 @@ public final class PlayerSessions implements Listener {
 			acquired = SessionLease.acquire(uuid, token);
 		} catch (Exception ex) {
 			MMLog.severe("Refusing login for uuid=" + uuid + " name=" + event.getName() + ": could not take their session lease and read their data", ex);
-			/* The script may still run after this gave up on it; this runs after it, on the same connection */
+			/*
+			 * This login gave up waiting, but redis may still run the script and take the lease. This release uses the same
+			 * connection, so it runs after that.
+			 */
 			SessionLease.release(uuid, token);
 			event.disallow(AsyncPlayerPreLoginEvent.Result.KICK_OTHER, Component.text("Could not load your player data, please try again", NamedTextColor.RED));
 			return;
@@ -369,11 +366,14 @@ public final class PlayerSessions implements Listener {
 	}
 
 	private synchronized void addPendingLogin(UUID uuid, PendingLogin login) {
-		/* Any login this replaces has lost the lease, as only one holds it */
+		/* If there was another login here, it has already lost its lease to this one */
 		mPendingLogins.put(uuid, login);
 	}
 
-	/* Last: a login refused after it took the lease will never load to release it */
+	/*
+	 * At MONITOR to catch logins that another plugin refused after the lease was taken. They'll never load, so
+	 * nothing else releases it.
+	 */
 	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = false)
 	public void dropRefusedLogin(AsyncPlayerPreLoginEvent event) {
 		UUID uuid = event.getPlayerProfile().getId();
@@ -391,7 +391,7 @@ public final class PlayerSessions implements Listener {
 		releasePendingLease(uuid, login);
 	}
 
-	/* The pending login for this player, or null if there is none, or it has expired, when its lease is released */
+	/* Null if there is none or it has expired. Releases the lease of an expired one. */
 	private synchronized @Nullable PendingLogin pendingLogin(UUID uuid) {
 		PendingLogin login = mPendingLogins.get(uuid);
 		if (login != null && login.mExpiresAt < System.currentTimeMillis()) {
@@ -402,9 +402,11 @@ public final class PlayerSessions implements Listener {
 		return login;
 	}
 
-	/* The heartbeat: renews the lease of every session and pending login here, in one script */
 	private void renewLeases() {
-		/* A lease that went missing is taken again for a session, but not for a login that may never load */
+		/*
+		 * If a lease is missing in redis, a session takes it again. A pending login doesn't, because it may never
+		 * load.
+		 */
 		Map<UUID, String> retakable = new HashMap<>();
 		Map<UUID, String> extendOnly = new HashMap<>();
 		synchronized (this) {
@@ -436,7 +438,10 @@ public final class PlayerSessions implements Listener {
 		});
 	}
 
-	/** The session or login holding {@code token} has lost the lease to another session: fail and kick it, or refuse it as it loads. Main thread */
+	/**
+	 * Call this when another session has taken the lease. Kicks the player, or refuses them when they load if
+	 * they are still logging in. Main thread only.
+	 */
 	static void leaseLost(UUID uuid, @Nullable String token) {
 		if (token == null) {
 			return;
@@ -459,10 +464,9 @@ public final class PlayerSessions implements Listener {
 	}
 
 	/*
-	 * Refuses a connection that must not play: its session failed, or ended because another
-	 * connection's close was taken for its own, or it has none, as a second connection for an account
-	 * already here, or a login that loaded too late or after a newer one replaced it. The advancement
-	 * load runs before this event, while the player has no game connection, so a kick would do nothing.
+	 * Advancements load before this event. If that failed, the player couldn't be kicked because they had no game
+	 * connection yet, so refuse them here. This also catches connections without a session, such as a second one
+	 * for the same account or a login that took too long to load.
 	 */
 	@EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
 	public void refuseFailedLogin(PlayerLoginEvent event) {
@@ -490,13 +494,12 @@ public final class PlayerSessions implements Listener {
 				player.kick(LOAD_ERROR_MSG);
 			}
 		} else if (session.getState() == PlayerSession.State.FAILED) {
-			/* The kick scheduled when the load failed did nothing if it ran before the player had a game connection */
+			/* The first kick did nothing if the load failed before the player had a game connection */
 			player.kick(LOAD_ERROR_MSG);
 		} else {
 			/*
-			 * Other plugins load their own state in their join handlers, and a save before they have
-			 * would write their empty state. Their MONITOR handlers may still run after this one, so
-			 * saving starts on the next tick, once the join event is certainly over.
+			 * Other plugins load their data in their own join handlers, and saving before that would save empty data.
+			 * Some of their MONITOR handlers may run after this one, so wait a tick.
 			 */
 			Bukkit.getScheduler().runTask(mPlugin, session::joined);
 		}
@@ -504,7 +507,10 @@ public final class PlayerSessions implements Listener {
 
 	/* ******************* Disconnect ******************* */
 
-	/* A player without a kept session (saving disabled, or joined without one) is never saved, so their quit is their end */
+	/*
+	 * Without a session nothing happens when the connection closes, so fire the event here. That's usually
+	 * somebody who was just kicked for joining without one.
+	 */
 	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = false)
 	public void playerQuitEvent(PlayerQuitEvent event) {
 		Player player = event.getPlayer();
@@ -514,9 +520,8 @@ public final class PlayerSessions implements Listener {
 	}
 
 	/*
-	 * The end of every connection past pre-login, including ones that never joined. Paper fires it
-	 * after the quit event and the final save, so nothing of the session is still needed. It is not
-	 * always fired on the main thread.
+	 * Paper fires this for every connection that got past pre-login, even if the player never joined. It comes
+	 * after the quit event and the final save. Don't count on it being on the main thread.
 	 */
 	@EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = false)
 	public void playerConnectionCloseEvent(PlayerConnectionCloseEvent event) {
@@ -535,14 +540,17 @@ public final class PlayerSessions implements Listener {
 			return;
 		}
 		/*
-		 * Before the in-game check, which would also ignore this close: the refused connection's
-		 * close must be taken now, or this session's own close would later be taken for it.
+		 * Check this before the check for players in the game. That one ignores the close event too, but it
+		 * would still be expected here, and the close of the real session would be ignored later.
 		 */
 		if (session.takeRefusedClose()) {
 			MMLog.debug(() -> "Taking connection close for uuid=" + uuid + " as a refused duplicate login's");
 			return;
 		}
-		/* Paper takes a player out of the game before their connection's close, so this is another connection's */
+		/*
+		 * Paper removes a player from the game before it fires their close event, so this one is from another
+		 * connection
+		 */
 		if (Bukkit.getPlayer(uuid) == session.getPlayer()) {
 			MMLog.debug(() -> "Ignoring connection close for uuid=" + uuid + " whose session's player is still in the game");
 			return;
@@ -551,22 +559,28 @@ public final class PlayerSessions implements Listener {
 		MMLog.debug(() -> "Ending session " + session);
 		writeReplacement(session);
 		PlayerSession.Leaving leaving = session.getLeaving();
-		/* Before the session ends, which every later login of this player (here or anywhere) waits for */
+		/*
+		 * Fire this before the lease is released, or the player could already be logging in again while plugins
+		 * clean up
+		 */
 		Bukkit.getPluginManager().callEvent(new PlayerSessionEndEvent(session.getPlayer(), leaving == null ? null : leaving.departure()));
 		try {
 			session.release();
 		} finally {
-			/* Whatever happens, so the next login can never wait on this one forever */
+			/* Always end the session, or the player's next login here waits for it and is refused */
 			session.end();
 		}
-		/* Only this session: a new login may already have replaced it */
+		/* A new login may have replaced this session already, so only remove this one */
 		session.finished().whenComplete((ignored, ex) -> mSessions.remove(uuid, session));
 		if (BukkitConfigAPI.getScoreboardCleanupEnabled()) {
 			mAdapter.resetPlayerScores(session.getName(), Bukkit.getScoreboardManager().getMainScoreboard());
 		}
 	}
 
-	/* Writes the data a handoff replaces the player's with, if they are leaving for one. After their final save, which redis runs first, as both go over the same connection */
+	/*
+	 * For stash get, rollback and loadFromPlayer. Must come after the final save, or the final save would
+	 * replace this as the newest data.
+	 */
 	private static void writeReplacement(PlayerSession session) {
 		if (!(session.getLeaving() instanceof PlayerSession.Replacement replacement)) {
 			return;
@@ -583,11 +597,10 @@ public final class PlayerSessions implements Listener {
 	/* ******************* Departures ******************* */
 
 	/**
-	 * Asks the proxy, over the player's own connection, to take them off this shard for
-	 * {@code leaving}. If they are still here and connected after {@code timeoutTicks}, the proxy
-	 * never acted: the request is dropped and {@code onTimeout} runs. Main thread only.
+	 * Asks the proxy to take the player off this shard. If they are still connected after {@code timeoutTicks},
+	 * the request is dropped and {@code onTimeout} runs. Main thread only.
 	 *
-	 * @throws RuntimeException if the message could not be sent; then nothing is left pending
+	 * @throws RuntimeException if the message could not be sent. The player isn't leaving then.
 	 */
 	@SuppressWarnings("ReferenceEquality") // The same request, not an equal one
 	static void depart(PlayerSession session, PlayerSession.Leaving leaving, String channel, byte[] message, int timeoutTicks, Runnable onTimeout) {
@@ -605,7 +618,7 @@ public final class PlayerSessions implements Listener {
 				return;
 			}
 			if (!INSTANCE.mAdapter.isConnected(player)) {
-				/* The proxy has acted; the quit is on its way */
+				/* Disconnected already, the server just hasn't handled the quit yet */
 				return;
 			}
 			MMLog.warning("Proxy did not act on " + leaving + " for player=" + session.getName() + " in time");
@@ -614,20 +627,26 @@ public final class PlayerSessions implements Listener {
 		}, timeoutTicks);
 	}
 
-	/** The open session for this exact Player object, or null */
+	/** Null if there is no open session, or if it belongs to another connection of the same player */
 	static @Nullable PlayerSession currentSession(Player player) {
 		return INSTANCE.current(player);
 	}
 
 	/* ******************* Waiting for saves ******************* */
 
-	/** Completes once every save made so far for this player, by their current or just-ended session, has committed */
+	/**
+	 * Completes once redis has answered every save made so far for this player, even if some of them failed.
+	 * Also works just after they left.
+	 */
 	static CompletableFuture<Void> writesCommitted(Player player) {
 		PlayerSession session = INSTANCE.mSessions.get(player.getUniqueId());
 		return session == null ? CompletableFuture.completedFuture(null) : session.writesCommitted();
 	}
 
-	/** Runs {@code callback} (on the main thread if {@code sync}, else async) once every save made so far for this player has committed */
+	/**
+	 * Runs {@code callback} after the saves made so far for this player, on the main thread if {@code sync}. It
+	 * also runs if a save failed or the wait timed out, so the newest data in redis may still be an older save.
+	 */
 	static void waitForSaves(Player player, Runnable callback, boolean sync) {
 		if (!hasPendingWrites(player) && !BukkitConfigAPI.getSavingDisabled()) {
 			MMLog.warning("Got request to wait for save commit but no pending save operations found. This might be a bug with the plugin that uses MonumentaRedisSync");
@@ -651,7 +670,7 @@ public final class PlayerSessions implements Listener {
 		return session != null && session.hasPendingWrites();
 	}
 
-	/** Records a player data write made outside any session, so shutdown waits for it. Returns it. */
+	/** For writes made outside any session, so that shutdown waits for them too */
 	static <T> CompletableFuture<T> trackOtherWrite(CompletableFuture<T> write) {
 		INSTANCE.mOtherWrites.add(write);
 		write.whenComplete((ignored, ex) -> INSTANCE.mOtherWrites.remove(write));
@@ -672,11 +691,11 @@ public final class PlayerSessions implements Listener {
 	}
 
 	/*
-	 * Called while the plugin is being disabled, before redis is closed. Sessions removed at
-	 * shutdown get no close event, so their pending handoffs are written and their leases released
-	 * here, behind their saves, as at any session's end. Then waits, up to the usual timeout, for
-	 * every write of player data handed to redis to commit: the shard stops as soon as it is empty,
-	 * so the last player's final save may well still be in flight.
+	 * Must run before redis is closed. A shard can stop right after its last player left, so their final save
+	 * may still be on the way, and closing redis would drop it.
+	 *
+	 * Players who are online at shutdown don't get a close event, so their handoff data is written and their
+	 * lease released here.
 	 */
 	@SuppressWarnings("NullAway") // INSTANCE is null if enabling failed before it was created
 	static void onDisable() {
@@ -715,7 +734,7 @@ public final class PlayerSessions implements Listener {
 
 	/* ******************* Cached data, for the API ******************* */
 
-	/** The player's content data, or empty content data, not kept, if they have no session here */
+	/** Blank if the player has no session here. Changes to that blank one aren't saved. */
 	static ContentData getContentData(UUID uuid) {
 		PlayerSession session = INSTANCE.active(uuid);
 		return session == null ? new ContentData("") : session.getContentData();
