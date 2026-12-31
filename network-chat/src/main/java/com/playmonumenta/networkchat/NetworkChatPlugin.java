@@ -12,15 +12,22 @@ import com.playmonumenta.networkchat.channel.ChannelWhisper;
 import com.playmonumenta.networkchat.channel.ChannelWorld;
 import com.playmonumenta.networkchat.commands.ChatCommand;
 import com.playmonumenta.networkchat.inlinereplacements.ReplacementsManager;
+import com.playmonumenta.networkchat.utils.FileUtils;
 import com.playmonumenta.networkchat.utils.MMLog;
 import com.playmonumenta.networkchat.utils.MessagingUtils;
 import com.playmonumenta.networkrelay.NetworkRelayAPI;
 import com.playmonumenta.networkrelay.NetworkRelayMessageEvent;
 import com.playmonumenta.redissync.RedisAPI;
+import java.io.File;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.Map;
+import java.util.Set;
+import java.util.SortedSet;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.zip.ZipFile;
+import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextColor;
 import org.bukkit.Bukkit;
@@ -49,6 +56,7 @@ public class NetworkChatPlugin extends JavaPlugin implements Listener {
 
 	private static final Map<String, TextColor> mMessageColors = new ConcurrentSkipListMap<>();
 	private static final Map<String, String> mMessageFormats = new ConcurrentSkipListMap<>();
+	private static SortedSet<String> mAvailablePronouns = new TreeSet<>();
 	private static String mChatModLogCommand = mDefaultChatModLogCommand;
 
 	private static ChatFilter mGlobalChatFilter = new ChatFilter();
@@ -178,7 +186,7 @@ public class NetworkChatPlugin extends JavaPlugin implements Listener {
 				if (dataStr != null) {
 					Gson gson = new Gson();
 					final JsonObject dataJson = gson.fromJson(dataStr, JsonObject.class);
-					Bukkit.getServer().getScheduler().runTask(INSTANCE,
+					Bukkit.getServer().getScheduler().runTask(getInstance(),
 						() -> mGlobalChatFilter = ChatFilter.fromJson(Bukkit.getConsoleSender(), dataJson));
 				}
 			});
@@ -190,7 +198,7 @@ public class NetworkChatPlugin extends JavaPlugin implements Listener {
 						return;
 					}
 					if (dataStr != null) {
-						Bukkit.getServer().getScheduler().runTask(INSTANCE,
+						Bukkit.getServer().getScheduler().runTask(getInstance(),
 							() -> mChatModLogCommand = dataStr);
 					}
 				});
@@ -219,8 +227,33 @@ public class NetworkChatPlugin extends JavaPlugin implements Listener {
 	}
 
 	public static void reload(CommandSender sender) {
-		Bukkit.getScheduler().runTaskAsynchronously(getInstance(),
-			() -> mGlobalChatFilter = ChatFilter.globalFilter(sender));
+		mGlobalChatFilter = ChatFilter.globalFilter(sender);
+		loadAvailablePronouns(sender);
+	}
+
+	private static void loadAvailablePronouns(CommandSender sender) {
+		sender.sendMessage(Component.text("Loading pronouns...", NamedTextColor.GREEN));
+		Bukkit.getScheduler().runTaskAsynchronously(getInstance(), () -> {
+			String pronounsLocation = getInstance().getDataFolder() + File.separator + "global_filters" + File.separator + "pronouns.txt";
+			File pronounsPath = new File(pronounsLocation);
+			if (!pronounsPath.isFile()) {
+				sender.sendMessage(Component.text(
+					"Cannot find pronouns file at " + pronounsPath
+					+ "; please add a text file listing accepted pronouns to enable this feature", NamedTextColor.RED
+				));
+				return;
+			}
+
+			try {
+				mAvailablePronouns = new TreeSet<>(FileUtils.readFileLines(pronounsLocation));
+				sender.sendMessage(Component.text("Loaded " + mAvailablePronouns.size() + " pronouns", NamedTextColor.GREEN));
+			} catch (Exception e) {
+				sender.sendMessage(Component.text(
+					"Failed to read pronouns file at " + pronounsPath
+					+ "; please check if the file is utf-8 and file access is allowed", NamedTextColor.RED
+				));
+			}
+		});
 	}
 
 	public static int getMessageTtl() {
@@ -341,6 +374,10 @@ public class NetworkChatPlugin extends JavaPlugin implements Listener {
 			.replace("<details>", details);
 		Bukkit.getScheduler().runTask(getInstance(),
 			() -> Bukkit.getServer().dispatchCommand(Bukkit.getConsoleSender(), finishedCommand));
+	}
+
+	public static Set<String> getAvailablePronouns() {
+		return Collections.unmodifiableSortedSet(mAvailablePronouns);
 	}
 
 	public static ChatFilter globalFilter() {
