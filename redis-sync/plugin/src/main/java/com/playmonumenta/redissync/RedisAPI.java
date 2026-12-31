@@ -12,6 +12,9 @@ import io.lettuce.core.api.StatefulRedisConnection;
 import io.lettuce.core.api.async.RedisAsyncCommands;
 import io.lettuce.core.codec.RedisCodec;
 import io.lettuce.core.codec.StringCodec;
+import io.lettuce.core.event.Event;
+import io.lettuce.core.event.connection.ConnectionActivatedEvent;
+import io.lettuce.core.event.connection.ReconnectFailedEvent;
 import io.lettuce.core.protocol.ProtocolVersion;
 import io.lettuce.core.resource.ClientResources;
 import io.lettuce.core.resource.Delay;
@@ -28,6 +31,7 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -83,6 +87,33 @@ public class RedisAPI {
 				ctx.close();
 			} else {
 				ctx.fireExceptionCaught(cause);
+			}
+		}
+	}
+
+	/** Logs an exception every minute that redis isn't reachable, so that it shows up in the exception tracker. */
+	private static final class OutageLogger {
+		private static final long LOG_INTERVAL_SECONDS = 60;
+
+		private long mDownSince;
+		private long mNextLogSeconds;
+		private boolean mDown = false;
+
+		private void onEvent(Event event) {
+			if (event instanceof ConnectionActivatedEvent) {
+				mDown = false;
+			} else if (event instanceof ReconnectFailedEvent failed) {
+				if (!mDown) {
+					mDown = true;
+					mDownSince = System.nanoTime();
+					mNextLogSeconds = LOG_INTERVAL_SECONDS;
+				}
+				long downSeconds = TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - mDownSince);
+				if (downSeconds >= mNextLogSeconds) {
+					mNextLogSeconds = downSeconds + LOG_INTERVAL_SECONDS;
+					MMLog.severe("Redis has been unavailable for " + downSeconds + " seconds, everything sent to it is waiting in memory",
+						new IllegalStateException("Can't reconnect to redis", failed.getCause()));
+				}
 			}
 		}
 	}
@@ -261,6 +292,7 @@ public class RedisAPI {
 			// The default backs off to 30 seconds between attempts
 			.reconnectDelay(Delay.constant(RECONNECT_DELAY))
 			.build();
+		mClientResources.eventBus().get().subscribe(new OutageLogger()::onEvent);
 		mRedisClient = RedisClient.create(mClientResources, RedisURI.Builder.redis(hostname, port).build());
 		/*
 		 * While redis loads its data after a restart it accepts connections, but fails nearly every command.
