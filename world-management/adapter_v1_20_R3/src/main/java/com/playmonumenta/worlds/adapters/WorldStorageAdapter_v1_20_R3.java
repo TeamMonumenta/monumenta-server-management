@@ -3,15 +3,20 @@ package com.playmonumenta.worlds.adapters;
 import de.tr7zw.nbtapi.NBT;
 import de.tr7zw.nbtapi.NBTContainer;
 import de.tr7zw.nbtapi.iface.ReadWriteNBT;
+import io.papermc.paper.chunk.system.scheduling.NewChunkHolder;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.storage.RegionFile;
+import org.bukkit.World;
+import org.bukkit.craftbukkit.v1_20_R3.CraftWorld;
 import org.jetbrains.annotations.Nullable;
 
 /*
@@ -37,6 +42,15 @@ public class WorldStorageAdapter_v1_20_R3 implements WorldStorageAdapter {
 	@Override
 	public void writeNbtFile(Path file, ReadWriteNBT nbt) throws IOException {
 		NbtIo.writeCompressed(unwrap(nbt), file);
+	}
+
+	@Override
+	public List<Runnable> getChunkSaveTasks(World world) {
+		List<Runnable> tasks = new ArrayList<>();
+		for (NewChunkHolder holder : ((CraftWorld) world).getHandle().chunkTaskScheduler.chunkHolderManager.getChunkHolders()) {
+			tasks.add(() -> holder.save(false, false));
+		}
+		return tasks;
 	}
 
 	// NBT-API hands out a live view of the native tag; recovering it avoids a serialization round trip.

@@ -13,6 +13,7 @@ import com.playmonumenta.redissync.event.UpdateAvailableContentIdsEvent;
 import com.playmonumenta.worlds.common.MMLog;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -31,12 +32,14 @@ import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.plugin.Plugin;
+import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.scheduler.BukkitTask;
 import org.jetbrains.annotations.Nullable;
 import org.spigotmc.event.player.PlayerSpawnLocationEvent;
 
 public class WorldManagementListener implements Listener {
 	private static final String IDENTIFIER = "MonumentaWorldManagementV1";
+	private static final long SAVE_NANOS_PER_TICK = 2_000_000;
 	private static @Nullable WorldManagementListener INSTANCE = null;
 
 	private @Nullable BukkitTask mUnloadTask = null;
@@ -415,14 +418,7 @@ public class WorldManagementListener implements Listener {
 						int idleTime = worldIdleTimes.getOrDefault(world.getUID(), 0) + 200;
 						if (idleTime > WorldManagementPlugin.getUnloadInactiveWorldAfterTicks()) {
 							MMLog.info("Unloading world '" + world.getName() + "' which has had no players for " + idleTime + " ticks");
-							MonumentaWorldManagementAPI.unloadWorld(world.getName()).whenComplete((unused, ex) -> {
-								if (ex != null) {
-									MMLog.warning("Failed to unload world '" + world.getName() + "'", ex);
-								} else {
-									worldIdleTimes.remove(world.getUID());
-									MMLog.info("Unloaded world " + world.getName());
-								}
-							});
+							saveThenUnload(world, () -> worldIdleTimes.remove(world.getUID()));
 							// Even though it hasn't unloaded yet, reset its idle time so it won't attempt to unload constantly
 							worldIdleTimes.put(world.getUID(), 0);
 						} else {
@@ -432,6 +428,41 @@ public class WorldManagementListener implements Listener {
 				}
 			}, 200, 200);
 		}
+	}
+
+	/*
+	 * Unloading a world saves all its chunks and waits for the disk, which can freeze the shard for a second.
+	 * Saving them a few per tick first leaves little to do for that save, which is still needed for what changes meanwhile.
+	 */
+	private void saveThenUnload(World world, Runnable onUnload) {
+		Iterator<Runnable> chunkSaves = WorldStorageAdapters.get().getChunkSaveTasks(world).iterator();
+		new BukkitRunnable() {
+			@Override
+			public void run() {
+				// Not the same object if the world was unloaded by something else and loaded again
+				if (Bukkit.getWorld(world.getUID()) != world || !world.getPlayers().isEmpty()) {
+					MMLog.info("World '" + world.getName() + "' is in use again or already unloaded, not unloading it");
+					cancel();
+					return;
+				}
+				long end = System.nanoTime() + SAVE_NANOS_PER_TICK;
+				while (chunkSaves.hasNext() && System.nanoTime() < end) {
+					chunkSaves.next().run();
+				}
+				if (chunkSaves.hasNext()) {
+					return;
+				}
+				cancel();
+				MonumentaWorldManagementAPI.unloadWorld(world.getName()).whenComplete((unused, ex) -> {
+					if (ex != null) {
+						MMLog.warning("Failed to unload world '" + world.getName() + "'", ex);
+					} else {
+						onUnload.run();
+						MMLog.info("Unloaded world " + world.getName());
+					}
+				});
+			}
+		}.runTaskTimer(mPlugin, 0, 1);
 	}
 
 	/**
