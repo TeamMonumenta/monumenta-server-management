@@ -36,7 +36,7 @@ monumenta {
 		//  it is always available to plugins, but it can't be listed as a hard dependency or loading will fail
 		softDepends = listOf("NBTAPI")
 	)
-	versionAdapterApi("adapter_api") {
+	versionAdapterApi("adapter_api", paper = "1.20.4") {
 		dependencies {
 			compileOnly(nbtapi)
 			compileOnly(annotations)

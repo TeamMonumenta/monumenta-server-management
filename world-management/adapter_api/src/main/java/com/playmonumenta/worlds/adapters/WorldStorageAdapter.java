@@ -3,6 +3,8 @@ package com.playmonumenta.worlds.adapters;
 import de.tr7zw.nbtapi.iface.ReadWriteNBT;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.List;
+import org.bukkit.World;
 
 /*
  * Version-specific access to Minecraft's on-disk world storage.
@@ -24,4 +26,8 @@ public interface WorldStorageAdapter {
 
 	// Writes a gzip-compressed standalone NBT file, such as level.dat.
 	void writeNbtFile(Path file, ReadWriteNBT nbt) throws IOException;
+
+	// One task for each chunk in memory, which does what the server's autosave does for that chunk.
+	// They must run on the main thread and don't wait for the disk.
+	List<Runnable> getChunkSaveTasks(World world);
 }
