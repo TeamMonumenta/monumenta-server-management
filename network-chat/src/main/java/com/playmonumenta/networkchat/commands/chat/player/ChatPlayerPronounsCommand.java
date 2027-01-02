@@ -15,6 +15,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.stream.Collectors;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.format.NamedTextColor;
@@ -103,21 +104,17 @@ public class ChatPlayerPronounsCommand {
 					throw CommandUtils.fail(sender, "You do not have permission to run this command.");
 				}
 
-				String[] pronouns = Objects.requireNonNull(args.getByArgument(pronounsArg)).split(" ");
-				if (pronouns.length > PlayerState.MAX_PRONOUNS) {
+				String[] pronounArgs = args.getByArgumentOrDefault(pronounsArg, "").split(" ");
+				if (pronounArgs.length > PlayerState.MAX_PRONOUNS) {
 					sender.sendMessage(Component.text("You may only set up to %d pronouns in order to prevent obscuring chat".formatted(PlayerState.MAX_PRONOUNS), NamedTextColor.RED));
 					return 0;
 				}
-				boolean unapproved = false;
+				Set<String> pronouns = new HashSet<>(Arrays.asList(pronounArgs));
 				for (String s : pronouns) {
 					if (!NetworkChatPlugin.getAvailablePronouns().contains(s)) {
-						unapproved = true;
-						break;
+						sender.sendMessage(Component.text("You may only use pre-approved pronouns, but are free to suggest more to the mod team. (Use command completion and check spelling/capitalization if needed.)", NamedTextColor.RED));
+						return 0;
 					}
-				}
-				if (unapproved) {
-					sender.sendMessage(Component.text("You may only use pre-approved pronouns, but are free to suggest more to the mod team. (Use command completion and check spelling/capitalization if needed.)", NamedTextColor.RED));
-					return 0;
 				}
 
 				CommandSender callee = CommandUtils.getCallee(sender);
@@ -134,11 +131,11 @@ public class ChatPlayerPronounsCommand {
 					throw CommandUtils.fail(sender, MessagingUtils.noChatStateStr(target));
 				}
 				target.sendMessage(Component.text("Your pronouns have been set to:", NamedTextColor.GRAY));
-				state.setPronouns(Arrays.asList(pronouns));
+				state.setPronouns(pronouns);
 				target.sendMessage(Component.text(String.join(" ", state.pronouns()))
 					.clickEvent(ClickEvent.suggestCommand("/" + ChatCommand.COMMAND + " player pronouns set " + String.join(" ", state.pronouns()))));
 
-				return pronouns.length;
+				return pronouns.size();
 			})
 			.register();
 	}
