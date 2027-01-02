@@ -21,6 +21,7 @@ import dev.jorel.commandapi.CommandAPI;
 import dev.jorel.commandapi.exceptions.WrapperCommandSyntaxException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -788,7 +789,7 @@ public class PlayerState {
 		return mPronouns;
 	}
 
-	public void setPronouns(List<String> newPronouns) {
+	public void setPronouns(Collection<String> newPronouns) {
 		mPronouns.clear();
 		mPronouns.addAll(newPronouns);
 		RemotePlayerAPI.refreshPlayer(mPlayerId);
